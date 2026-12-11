@@ -418,6 +418,20 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
             [ord(c) for c in (base_prefix + "turn1\n<|im_end|>\nturn2\n<think>\n")],
         )
         self.assertLess(max(encoded_lens), len(base_prefix))
+        # Diverging sibling continuations also reuse the shared base prefix via LCP suffix-backoff.
+        encoded_lens.clear()
+        p_t2_sib = plane.plan_kv_shared_chat_request(
+            {**d1_payload, "messages": [{"role": "user", "content": "t2_sib"}]},
+            render_prompt=lambda m, _t, _kw: base_prefix + "sibling_branch_payload_different_tool_output_0123456789\n<think>\n",
+            encode_tokens=char_encode,
+        )
+        self.assertIsNotNone(p_t2_sib)
+        expected_sib = base_prefix + "sibling_branch_payload_different_tool_output_0123456789\n<think>\n"
+        self.assertEqual(
+            p_t2_sib["completion_body"]["prompt"][: len(expected_sib)],
+            [ord(c) for c in expected_sib],
+        )
+        self.assertLess(max(encoded_lens), len(base_prefix))
 
         # Actor requests (with request_id) are never rewritten.
         self.assertIsNone(plane.plan_kv_shared_chat_request(

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import os
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -58,6 +59,7 @@ DEFAULT_MAX_GENERATED_TOKENS = 131072
 MAX_CACHED_ACTOR_PROMPTS = 32
 MAX_INFLIGHT_ACTOR_REQUESTS = MAX_CACHED_ACTOR_PROMPTS * 4
 INCREMENTAL_TOKENIZE_BACKOFF_TOKENS = 32
+INCREMENTAL_TOKENIZE_CHARS_PER_TOKEN_ESTIMATE = 3
 MAX_PREFIX_RING_PER_KEY = 4
 FORK_BRANCH_TOP_LOGPROBS = 5
 FORK_MAX_SECONDARY_BRANCHES = 2
@@ -1569,27 +1571,65 @@ class SelfSpeculationControlPlane:
             best_len = 0
             best_match: tuple[list[int], int] | None = None
             for prev_text, prev_ids in reversed(ring):
-                if len(prev_ids) <= INCREMENTAL_TOKENIZE_BACKOFF_TOKENS:
+                n_prev = len(prev_ids)
+                if n_prev <= INCREMENTAL_TOKENIZE_BACKOFF_TOKENS:
                     continue
-                tail_ids = prev_ids[-INCREMENTAL_TOKENIZE_BACKOFF_TOKENS:]
-                tail_raw = token_decoder(tail_ids)
-                if inspect.isawaitable(tail_raw) or not isinstance(tail_raw, str) or not tail_raw:
+                lcp = len(os.path.commonprefix((rendered, prev_text)))
+                if lcp <= best_len:
                     continue
-                if not prev_text.endswith(tail_raw):
-                    continue
-                prefix_len = len(prev_text) - len(tail_raw)
+                diverged_chars = len(prev_text) - lcp
+                drop = min(
+                    n_prev,
+                    max(
+                        INCREMENTAL_TOKENIZE_BACKOFF_TOKENS,
+                        diverged_chars // INCREMENTAL_TOKENIZE_CHARS_PER_TOKEN_ESTIMATE
+                        + INCREMENTAL_TOKENIZE_BACKOFF_TOKENS,
+                    ),
+                )
+                cut = 0
+                prefix_len = 0
+                tail_raw = ""
+                anchor_ids: list[int] = []
+                anchor_raw = ""
+                while drop < n_prev:
+                    cut = n_prev - drop
+                    decoded = token_decoder(prev_ids[cut:])
+                    if inspect.isawaitable(decoded) or not isinstance(decoded, str) or not decoded:
+                        tail_raw = ""
+                        break
+                    tail_raw = decoded
+                    prefix_len = len(prev_text) - len(tail_raw)
+                    if prefix_len <= lcp:
+                        anchor_ids = prev_ids[cut : cut + INCREMENTAL_TOKENIZE_BACKOFF_TOKENS]
+                        anchor_dec = (
+                            tail_raw
+                            if drop == INCREMENTAL_TOKENIZE_BACKOFF_TOKENS
+                            else token_decoder(anchor_ids)
+                        )
+                        if inspect.isawaitable(anchor_dec) or not isinstance(anchor_dec, str) or not anchor_dec:
+                            tail_raw = ""
+                            break
+                        anchor_raw = anchor_dec
+                        if prefix_len + len(anchor_raw) <= lcp:
+                            break
+                        drop = min(n_prev, drop + INCREMENTAL_TOKENIZE_BACKOFF_TOKENS)
+                    else:
+                        drop = min(n_prev, max(drop + INCREMENTAL_TOKENIZE_BACKOFF_TOKENS, drop * 2))
                 if (
-                    prefix_len <= best_len
+                    not tail_raw
+                    or drop >= n_prev
+                    or prefix_len <= best_len
+                    or prefix_len + len(anchor_raw) > lcp
                     or len(rendered) <= prefix_len
-                    or not rendered.startswith(prev_text[:prefix_len])
-                    or rendered[prefix_len] != tail_raw[0]
+                    or not prev_text.endswith(tail_raw)
+                    or not tail_raw.startswith(anchor_raw)
                 ):
                     continue
-                # Runtime proof: re-encoding tail_raw from string start must reproduce the exact cached tail IDs
+                # Runtime proof: re-encoding anchor_raw from string start must reproduce the exact cached anchor IDs
                 # (guards against SentencePiece add_prefix_space or tokenizer-specific BOS boundary shifts).
-                if [int(t) for t in encode_tokens(tail_raw)] == tail_ids:
+                if [int(t) for t in encode_tokens(anchor_raw)] == anchor_ids:
                     best_len = prefix_len
-                    best_match = (prev_ids[:-INCREMENTAL_TOKENIZE_BACKOFF_TOKENS], prefix_len)
+                    best_match = (prev_ids[:cut], prefix_len)
             if best_match is not None:
                 prefix_ids, prefix_len = best_match
                 rendered_ids = [*prefix_ids, *[int(t) for t in encode_tokens(rendered[prefix_len:])]]
