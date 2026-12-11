@@ -374,6 +374,46 @@ class GatewayTest(unittest.TestCase):
                 base_len = len(upstream_prompts[0])
                 self.assertTrue(all(p[:base_len] == upstream_prompts[0] for p in upstream_prompts[1:]))
 
+            # Single-branch header skips logprobs; warm-conversation turn 2 skips actor prefill barrier.
+            seen_logprobs: list[bool] = []
+            def single_handler(request: httpx.Request) -> httpx.Response:
+                payload = json.loads(request.content.decode("utf-8"))
+                if request.url.path == "/v1/completions":
+                    seen_logprobs.append(bool(payload.get("logprobs")))
+                    sse = f'data: {json.dumps({"choices": [{"text": "read>\\n<parameter=path>\\nz.py\\n</parameter>\\n</function>\\n</tool_call>"}]})}\n\ndata: [DONE]\n\n'
+                    return httpx.Response(200, stream=_AsyncSSEStream(sse.encode("utf-8")), headers={"content-type": "text/event-stream"})
+                return httpx.Response(404)
+
+            app2, cp2, events2 = self._make_gateway(single_handler)
+            long_prompt = "[thinking=True|tools=1]user:" + ("x" * 40) + "<think>\n"
+            t1_msgs = [{"role": "user", "content": "x" * 40}]
+            t2_msgs = [*t1_msgs, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "next"}]
+            cp2.register_actor_context("req-t1", {"model": "Qwen/Qwen3.5-35B-A3B", "messages": t1_msgs, "tools": tools, "chat_template_kwargs": {"enable_thinking": True}}, wait_for_prefill=True)
+            cp2.register_actor_token_ids("req-t1", [ord(c) for c in long_prompt], prompt_text=long_prompt)
+            cp2.register_actor_context("req-t2", {"model": "Qwen/Qwen3.5-35B-A3B", "messages": t2_msgs, "tools": tools, "chat_template_kwargs": {"enable_thinking": True}}, wait_for_prefill=True)
+            # req-t2 has NOT finished prefill yet, yet warm conversation root allows turn 2 drafter to start immediately!
+            rel = await asyncio.wait_for(
+                cp2.acquire_prefix_prefill(
+                    {"model": "Qwen/Qwen3.5-35B-A3B", "messages": t2_msgs, "tools": tools, "chat_template_kwargs": {"enable_thinking": False}},
+                    timeout_s=1.0,
+                    actor_request_id="req-t2",
+                ),
+                timeout=0.1,
+            )
+            rel(False)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app2), base_url="http://test") as c2:
+                r_single = await c2.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": "Qwen/Qwen3.5-35B-A3B", "stream": True, "messages": t2_msgs, "tools": tools,
+                        "tool_choice": "required", "chat_template_kwargs": {"enable_thinking": False},
+                    },
+                    headers={"x-speculation-branches": "1"},
+                )
+                self.assertEqual(r_single.status_code, 200)
+            self.assertEqual(seen_logprobs, [False])
+            self.assertTrue(any(e.get("event") == "drafter_kv_shared" and e.get("branch_mode") == "single" for e in events2))
+
         asyncio.run(_run())
 
 

@@ -72,8 +72,9 @@ CHAT_COMPLETION_ID_HEX_LENGTH = 16
 TOOL_CALL_ID_HEX_LENGTH = 12
 FALLBACK_SPECIAL_TAGS = ("<tool_call>", "</tool_call>", "<think>", "</think>")
 ACTOR_REQUEST_ID_HEADER = "x-speculation-actor-id"
+BRANCH_COUNT_HEADER = "x-speculation-branches"
 HOP_BY_HOP_REQUEST_HEADERS = frozenset(
-    {"host", "content-length", "transfer-encoding", "content-encoding", ACTOR_REQUEST_ID_HEADER}
+    {"host", "content-length", "transfer-encoding", "content-encoding", ACTOR_REQUEST_ID_HEADER, BRANCH_COUNT_HEADER}
 )
 HOP_BY_HOP_RESPONSE_HEADERS = frozenset({"content-length", "transfer-encoding", "content-encoding"})
 
@@ -523,6 +524,11 @@ def create_gateway_app(
         t_start = time.perf_counter()
 
         actor_req_id = (request.headers.get(ACTOR_REQUEST_ID_HEADER) or "").strip() or None
+        raw_branch_count = (request.headers.get(BRANCH_COUNT_HEADER) or "").strip()
+        try:
+            requested_branches = int(raw_branch_count) if raw_branch_count else 0
+        except ValueError:
+            requested_branches = 0
         kv_plan: dict[str, Any] | None = None
         release_prefill = lambda _warmed=False: None
         if (
@@ -559,7 +565,9 @@ def create_gateway_app(
             primary_group: _DrafterBranchGroup | None = None
             branch_seed_text = ""
             raw_prompt = comp_body.get("prompt")
-            if config.enable_logprob_branching and prefix_sig is not None and isinstance(raw_prompt, list):
+            if config.enable_logprob_branching and requested_branches == 1:
+                branch_mode = "single"
+            elif config.enable_logprob_branching and prefix_sig is not None and isinstance(raw_prompt, list):
                 now_mono = time.perf_counter()
                 expired_keys = [
                     k for k, g in drafter_branch_groups.items()
@@ -645,7 +653,7 @@ def create_gateway_app(
                     trailing_after_call = ""
                     forced_unmatched_tail = ""
                     forced_prefix = bool(kv_plan.get("decoder_prefix"))
-                    single_call = parsed_body.get("parallel_tool_calls") is False
+                    single_call = parsed_body.get("parallel_tool_calls") is False or branch_mode.startswith("branch_")
                     boundary, close_text, inner_prefix = (
                         kv_plan.get("boundary") or "",
                         kv_plan.get("close_text") or "",

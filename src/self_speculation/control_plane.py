@@ -1234,9 +1234,11 @@ class SelfSpeculationControlPlane:
         self._max_closed_requests = max_closed_requests
         self._actor_thinking_kwargs: dict[str, dict[str, Any]] = {}
         self._actor_req_prefix_sig: dict[str, tuple[str, bytes]] = {}
+        self._actor_req_root: dict[str, tuple[str, bytes]] = {}
         self._actor_sig_prefill: dict[tuple[str, bytes], asyncio.Event] = {}
         self._actor_id_prefill: dict[str, asyncio.Event] = {}
         self._warmed_prefix_sigs: dict[tuple[str, bytes], None] = {}
+        self._warmed_conversation_roots: dict[tuple[str, bytes], None] = {}
         self._actor_prompt_id_cache: dict[tuple[str, bytes], tuple[list[int], str]] = {}
         self._drafter_prefix_id_cache: dict[tuple[str, bytes, bytes], tuple[list[int], str]] = {}
         self._drafter_text_prefix_ring: dict[tuple[str, bytes], list[tuple[str, list[int]]]] = {}
@@ -1261,10 +1263,14 @@ class SelfSpeculationControlPlane:
                 self._actor_thinking_kwargs[model] = _extract_template_kwargs(provider_payload)
                 if (sig := _chat_prefix_signature(provider_payload)) is not None:
                     self._actor_req_prefix_sig[n] = sig
-                    if wait_for_prefill and sig not in self._actor_prompt_id_cache:
+                    if (root := _conversation_root_key(provider_payload)) is not None:
+                        self._actor_req_root[n] = root
+                    if wait_for_prefill and sig not in self._actor_prompt_id_cache and not self.has_warm_conversation_root(provider_payload):
                         self._actor_sig_prefill.setdefault(sig, asyncio.Event())
                     while len(self._actor_req_prefix_sig) > MAX_INFLIGHT_ACTOR_REQUESTS:
-                        evicted_sig = self._actor_req_prefix_sig.pop(next(iter(self._actor_req_prefix_sig)))
+                        evicted_req = next(iter(self._actor_req_prefix_sig))
+                        evicted_sig = self._actor_req_prefix_sig.pop(evicted_req)
+                        self._actor_req_root.pop(evicted_req, None)
                         if (ev := self._actor_sig_prefill.pop(evicted_sig, None)) is not None:
                             ev.set()
         if not ok or not wait_for_prefill:
@@ -1292,6 +1298,11 @@ class SelfSpeculationControlPlane:
             if text and ids and (actor_kw := self._actor_thinking_kwargs.get(sig[0])) is not None:
                 with self._drafter_render_lock:
                     self._remember_rendered_prefix((sig[0], json_dumps_bytes(actor_kw, sort_keys=True)), text, ids)
+                if len(ids) > INCREMENTAL_TOKENIZE_BACKOFF_TOKENS and (root := self._actor_req_root.get(n)) is not None:
+                    self._warmed_conversation_roots.pop(root, None)
+                    self._warmed_conversation_roots[root] = None
+                    while len(self._warmed_conversation_roots) > MAX_CACHED_ACTOR_PROMPTS:
+                        del self._warmed_conversation_roots[next(iter(self._warmed_conversation_roots))]
             if (ev := self._actor_sig_prefill.pop(sig, None)) is not None:
                 ev.set()
         if ok:
@@ -1310,6 +1321,12 @@ class SelfSpeculationControlPlane:
     def has_cached_prefix(self, sig: tuple[str, bytes] | None) -> bool:
         return sig is not None and sig in self._actor_prompt_id_cache
 
+    def has_warm_conversation_root(self, payload: Mapping[str, Any]) -> bool:
+        if self.fork_runner is None or self.fork_runner.token_decoder is None:
+            return False
+        root = _conversation_root_key(payload)
+        return root is not None and root in self._warmed_conversation_roots
+
     async def acquire_prefix_prefill(
         self,
         payload: Mapping[str, Any],
@@ -1326,7 +1343,7 @@ class SelfSpeculationControlPlane:
         if sig is None or sig in self._actor_prompt_id_cache or sig in self._warmed_prefix_sigs:
             return noop
         actor_id = str(actor_request_id or "").strip() or None
-        if actor_id is not None and actor_id not in self._closed_requests:
+        if actor_id is not None and actor_id not in self._closed_requests and not self.has_warm_conversation_root(payload):
             actor_entry = self.fork_runner._actors.get(actor_id)
             if actor_entry is None or not actor_entry.prefill_ready:
                 id_ev = self._actor_id_prefill.setdefault(actor_id, asyncio.Event())
@@ -1735,6 +1752,7 @@ class SelfSpeculationControlPlane:
         if self.fork_runner is not None:
             self.fork_runner.evict_cached_base(request_id)
         self._signal_actor_id_prefill(request_id)
+        self._actor_req_root.pop(request_id, None)
         if (sig := self._actor_req_prefix_sig.pop(request_id, None)) is not None:
             if (ev := self._actor_sig_prefill.pop(sig, None)) is not None:
                 ev.set()
@@ -2053,6 +2071,26 @@ def _is_thinking_enabled(payload: Mapping[str, Any]) -> bool:
         return True
     effort = str(payload.get("reasoning_effort") or "").strip().lower()
     return effort in ("minimal", "low", "medium", "high", "xhigh")
+
+
+def _conversation_root_key(payload: Mapping[str, Any]) -> tuple[str, bytes] | None:
+    model = str(payload.get("model") or "").strip()
+    messages = payload.get("messages")
+    if not model or not isinstance(messages, list) or not messages:
+        return None
+    root_msgs: list[Any] = []
+    for msg in messages:
+        role = msg.get("role") if isinstance(msg, Mapping) else None
+        if role in ("assistant", "tool"):
+            break
+        root_msgs.append(msg)
+    if not root_msgs:
+        return None
+    try:
+        digest = hashlib.sha256(json_dumps_bytes({"m": root_msgs, "t": payload.get("tools") or []}, sort_keys=True)).digest()
+    except (TypeError, ValueError):
+        return None
+    return (model, digest)
 
 
 def _chat_prefix_signature(payload: Mapping[str, Any]) -> tuple[str, bytes] | None:
