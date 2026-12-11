@@ -975,6 +975,7 @@ class SnapshotForkRunner:
                 or not first_coerced
                 or not collect_logprobs
                 or not primary_steps
+                or not any(len(step[3]) > 1 or any(aid != step[0] for aid in step[3]) for step in primary_steps)
                 or not base_prompt_token_ids
                 or actor_boundary_pos >= 0
                 or self._actors.get(request_id) is None
@@ -1367,6 +1368,7 @@ class _ControlState:
     last_submitted_key: tuple[Any, ...] | None = None
     last_submitted_receipt: DraftReceipt | None = None
     latest_fork_attempt: int = 0
+    latest_secondary_attempt: int = 0
 
 
 def _bundle_registration_key(bundle: DraftBundle) -> tuple[Any, ...]:
@@ -1815,15 +1817,16 @@ class SelfSpeculationControlPlane:
                 f"self-speculation fork attempt {attempt} for {request_id!r} was superseded by attempt {state.latest_fork_attempt}"
             )
         state.latest_fork_attempt = attempt
+        options = payload.get("options")
+        defer_secondary = isinstance(options, Mapping) and bool(options.get("continuous", False))
         for previous in tuple(state.active_forks):
             if not previous.done():
                 state.superseded_forks.add(previous)
                 previous.cancel()
-        for previous_sec in tuple(state.secondary_tasks):
-            if not previous_sec.done():
-                previous_sec.cancel()
-        options = payload.get("options")
-        defer_secondary = isinstance(options, Mapping) and bool(options.get("continuous", False))
+        if not defer_secondary:
+            for previous_sec in tuple(state.secondary_tasks):
+                if not previous_sec.done():
+                    previous_sec.cancel()
         secondary_drafts: list[DraftRequest] = []
         deferred_secondary: list[asyncio.Task[tuple[DraftRequest, ...]]] = []
         fork_task: asyncio.Task[DraftRequest] = asyncio.create_task(
@@ -1873,9 +1876,15 @@ class SelfSpeculationControlPlane:
                     f"self-speculation fork attempt {attempt} for {request_id!r} was superseded by attempt {state.latest_fork_attempt}"
                 )
             state.self_draft = draft
-            state.self_secondary_drafts = tuple(secondary_drafts)
-            for sec_task in deferred_secondary:
-                self._schedule_secondary_drafts(request_id, state, sec_task, attempt)
+            if not defer_secondary:
+                state.self_secondary_drafts = tuple(secondary_drafts)
+                state.latest_secondary_attempt = attempt
+            elif deferred_secondary:
+                active_sec = [task for task in state.secondary_tasks if not task.done()]
+                for stale_sec in active_sec[: max(0, len(active_sec) - (FORK_MAX_SECONDARY_BRANCHES - 1))]:
+                    stale_sec.cancel()
+                for sec_task in deferred_secondary:
+                    self._schedule_secondary_drafts(request_id, state, sec_task, attempt)
             return await self._commit_bundle(
                 draft.request_id,
                 state,
@@ -1906,9 +1915,10 @@ class SelfSpeculationControlPlane:
                 if (
                     state.closed
                     or self._states.get(request_id) is not state
-                    or attempt < state.latest_fork_attempt
+                    or attempt < state.latest_secondary_attempt
                 ):
                     return
+                state.latest_secondary_attempt = attempt
                 state.self_secondary_drafts = sec_drafts
                 combined = self._combined(request_id, state, wait_for_active=False)
                 reg_key = _bundle_registration_key(combined)
@@ -1936,7 +1946,6 @@ class SelfSpeculationControlPlane:
                 if (
                     state.closed
                     or self._states.get(request_id) is not state
-                    or attempt < state.latest_fork_attempt
                     or state.last_submitted_key == reg_key
                 ):
                     return
@@ -1945,7 +1954,6 @@ class SelfSpeculationControlPlane:
                     receipt.registered
                     and not state.closed
                     and self._states.get(request_id) is state
-                    and attempt >= state.latest_fork_attempt
                 ):
                     state.last_submitted_key = reg_key
                     state.last_submitted_receipt = receipt
@@ -1955,18 +1963,6 @@ class SelfSpeculationControlPlane:
         task = asyncio.create_task(_run())
         state.pending_feedback_tasks.add(task)
         task.add_done_callback(state.pending_feedback_tasks.discard)
-
-    def has_pending_secondary(self, request_id: str) -> bool:
-        state = self._states.get(request_id)
-        return state is not None and any(not task.done() for task in state.secondary_tasks)
-
-    async def wait_for_secondary(self, request_id: str) -> None:
-        state = self._states.get(request_id)
-        if state is None:
-            return
-        tasks = [task for task in state.secondary_tasks if not task.done()]
-        if tasks:
-            await asyncio.wait(tasks)
 
     async def clear(self, request_id: str) -> DraftVerificationOutcome | None:
         request_id = request_id.strip()
@@ -2215,21 +2211,6 @@ def install_self_speculation_routes(
                                 "receipt": _serialize_receipt(receipt),
                             }) + b"\n"
                         )
-                        if control_plane.has_pending_secondary(req_id):
-                            post_wake_seqs = (*boundary_seqs, *(() if woke_on_close else close_seqs))
-                            sec_wait = asyncio.create_task(control_plane.wait_for_secondary(req_id))
-                            wake_wait = asyncio.create_task(
-                                runner.wait_for_actor_tokens(
-                                    req_id, None, None, wake_on_sequences=post_wake_seqs, wake_from=checked_from
-                                )
-                            )
-                            try:
-                                await asyncio.wait({sec_wait, wake_wait}, return_when=asyncio.FIRST_COMPLETED)
-                            finally:
-                                for pending_task in (sec_wait, wake_wait):
-                                    if not pending_task.done():
-                                        pending_task.cancel()
-                                await asyncio.gather(sec_wait, wake_wait, return_exceptions=True)
                         last_len = cur_len
                     except ControlRequestClosedError:
                         break

@@ -826,6 +826,88 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fb.submitted[-1].drafts[0].tool_calls[0].arguments["path"], long_path)
         self.assertLessEqual(len(fb.submitted[-1].drafts[0].token_ids), 16)
 
+    async def test_continuous_fork_overlaps_secondary_branch_with_next_attempt(self) -> None:
+        import json
+        from httpx import ASGITransport, AsyncClient
+        from self_speculation.models import TokenLogprob
+
+        sec1_started = asyncio.Event()
+        sec1_release = asyncio.Event()
+        attempt2_started = asyncio.Event()
+
+        class OverlapEngine(FakeEngine):
+            def __init__(self) -> None:
+                super().__init__()
+                self.capabilities = EngineCapabilities(
+                    prompt=True, token_ids=True, logprobs=True, prefix_cache=True,
+                    cache_read_reporting=True, stop_str_in_output=True,
+                )
+                self.primary_count = 0
+
+            async def stream(self, request: InferenceRequest) -> AsyncIterator[StreamChunk]:
+                self.requests.append(request)
+                if request.extra.get("logprobs"):
+                    self.primary_count += 1
+                    if self.primary_count == 1:
+                        text = 'read","arguments":{"path":"a.py"}}\n</tool_call>'
+                        tids = tuple(ord(ch) for ch in text)
+                        a_idx = text.index("a.py")
+                        lps = [
+                            TokenLogprob(
+                                token=f"token_id:{tid}",
+                                logprob=-0.05,
+                                top_logprobs={f"token_id:{tid}": -0.05, **({f"token_id:{ord('b')}": -0.35} if i == a_idx else {})},
+                            )
+                            for i, tid in enumerate(tids)
+                        ]
+                        yield StreamChunk(text=text, token_ids=tids, logprobs=tuple(lps), finish_reason="stop", usage={"cache_read_tokens": 12})
+                        return
+                    attempt2_started.set()
+                    text = 'read","arguments":{"path":"c.py"}}\n</tool_call>'
+                    tids = tuple(ord(ch) for ch in text)
+                    lps = [TokenLogprob(token=f"token_id:{tid}", logprob=-0.05, top_logprobs={f"token_id:{tid}": -0.05}) for tid in tids]
+                    yield StreamChunk(text=text, token_ids=tids, logprobs=tuple(lps), finish_reason="stop", usage={"cache_read_tokens": 18})
+                    return
+                sec1_started.set()
+                await sec1_release.wait()
+                tail = '.py"}}\n</tool_call>'
+                yield StreamChunk(text=tail, token_ids=tuple(ord(ch) for ch in tail), finish_reason="stop", usage={"cache_read_tokens": 24})
+
+        engine = OverlapEngine()
+        plane, fb = self._plane(engine)
+        plane.fork_runner.token_decoder = lambda ids: "".join(chr(int(t)) for t in ids)
+        app = FastAPI()
+        install_self_speculation_routes(app, plane, prewarmed_context=True)
+        plane.register_actor_context("ov-1", {"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "read"}}]}, wait_for_prefill=True)
+        plane.register_actor_token_ids("ov-1", [ord(c) for c in "prompt<think>\n"], prompt_text="prompt<think>\n")
+        plane.append_actor_generated_token_ids("ov-1", [ord(c) for c in "plan1"])
+
+        async def _driver() -> None:
+            await asyncio.wait_for(sec1_started.wait(), timeout=1.0)
+            plane.append_actor_generated_token_ids("ov-1", [ord(c) for c in " plan2"])
+            # Attempt 2 must start immediately while attempt 1's secondary branch is still running.
+            await asyncio.wait_for(attempt2_started.wait(), timeout=1.0)
+            sec1_release.set()
+            deadline = asyncio.get_running_loop().time() + 1.0
+            while (
+                not fb.submitted
+                or {d.tool_calls[0].arguments["path"] for d in fb.submitted[-1].drafts} != {"b.py", "c.py"}
+            ) and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.005)
+            plane.mark_actor_stream_ended("ov-1")
+
+        driver = asyncio.create_task(_driver())
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/self-speculation/fork",
+                json={"request_id": "ov-1", "context": {}, "snapshot": {"attempt": 1}, "options": {"stream": True, "continuous": True, "max_calls": 1, "prewarm_wait_ms": 20}},
+            )
+            self.assertEqual(resp.status_code, 200)
+            events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
+        await driver
+        self.assertEqual({e["call"]["arguments"]["path"] for e in events if e["event"] == "tool_call"}, {"a.py", "b.py", "c.py"})
+        self.assertEqual({d.tool_calls[0].arguments["path"] for d in fb.submitted[-1].drafts}, {"b.py", "c.py"})
+
 
 if __name__ == "__main__":
     unittest.main()
