@@ -2563,7 +2563,22 @@ def select_logprob_branch_points(
             scored.append((cum_lp + float(alt_lp), pos, alt_id, alt_text))
         cum_lp += float(chosen_lp)
     scored.sort(key=lambda item: item[0], reverse=True)
-    return [(pos, alt_id, alt_text) for _, pos, alt_id, alt_text in scored[:limit]]
+    # Maximize decision-position coverage first (one top alternative per distinct token position),
+    # filling remaining slots from runner-up alternatives only if fewer than `limit` positions exist.
+    selected: list[tuple[int, int, str]] = []
+    remainder: list[tuple[int, int, str]] = []
+    seen_positions: set[int] = set()
+    for _, pos, alt_id, alt_text in scored:
+        entry = (pos, alt_id, alt_text)
+        if pos not in seen_positions:
+            seen_positions.add(pos)
+            selected.append(entry)
+            if len(selected) >= limit:
+                return selected
+        else:
+            remainder.append(entry)
+    selected.extend(remainder[: limit - len(selected)])
+    return selected
 
 
 __all__ = [

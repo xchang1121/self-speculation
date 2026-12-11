@@ -918,6 +918,25 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({e["call"]["arguments"]["path"] for e in events if e["event"] == "tool_call"}, {"a.py", "b.py", "c.py"})
         self.assertEqual({d.tool_calls[0].arguments["path"] for d in fb.submitted[-1].drafts}, {"b.py", "c.py"})
 
+    def test_select_logprob_branch_points_prioritizes_distinct_positions(self) -> None:
+        from self_speculation.control_plane import select_logprob_branch_points
+
+        vocab = {1: "sed", 2: "pytest", 3: "560", 4: "545", 5: "555"}
+        steps = [
+            (1, "sed", -0.1, {1: -0.1, 2: -1.8}),
+            (3, "560", -0.6, {3: -0.6, 4: -0.8, 5: -0.9}),
+        ]
+        # Distinct positions win first even when a second alternative at pos=1 has higher joint logprob than pos=0.
+        self.assertEqual(
+            select_logprob_branch_points(steps, vocab.get, limit=2),
+            [(1, 4, "545"), (0, 2, "pytest")],
+        )
+        # Remaining slots still fall back to runner-up alternatives at seen positions when limit > distinct positions.
+        self.assertEqual(
+            select_logprob_branch_points(steps, vocab.get, limit=3),
+            [(1, 4, "545"), (0, 2, "pytest"), (1, 5, "555")],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
