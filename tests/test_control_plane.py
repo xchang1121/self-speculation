@@ -501,6 +501,55 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e["call"]["arguments"]["path"] for e in events[:2]], ["a.py", "b.py"])
         self.assertTrue(events[2]["receipt"]["registered"])
 
+    async def test_continuous_fork_streams_deduped_calls_until_actor_ends(self) -> None:
+        import json
+        from fastapi import FastAPI
+        from httpx import ASGITransport, AsyncClient
+
+        outputs = [
+            'read","arguments":{"path":"a.py"}}\n</tool_call>',
+            'read","arguments":{"path":"a.py"}}\n</tool_call>\n<tool_call>\n{"name":"read","arguments":{"path":"b.py"}}\n</tool_call>',
+        ]
+
+        class SteppingEngine(FakeEngine):
+            async def stream(self, request: InferenceRequest) -> AsyncIterator[StreamChunk]:
+                text = outputs.pop(0)
+                yield StreamChunk(text=text, token_ids=(1, 2), finish_reason="stop", usage={"cache_read_tokens": 10})
+
+        plane, _ = self._plane(SteppingEngine())
+        plane.register_actor_context("cont-1", {"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "read"}}]}, wait_for_prefill=True)
+        plane.register_actor_token_ids("cont-1", [1, 2, 3], prompt_text="<think>\n")
+        plane.append_actor_generated_token_ids("cont-1", [10, 11])
+        app = FastAPI()
+        install_self_speculation_routes(app, plane, prewarmed_context=True)
+
+        async def _advance_actor() -> None:
+            await asyncio.sleep(0.05)
+            plane.append_actor_generated_token_ids("cont-1", [12, 13])
+            await asyncio.sleep(0.05)
+            plane.mark_actor_stream_ended("cont-1")
+
+        feeder = asyncio.create_task(_advance_actor())
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            caps = (await client.get("/self-speculation/capabilities")).json()
+            self.assertTrue(caps["capabilities"]["fork_continuous"])
+            resp = await client.post(
+                "/self-speculation/fork",
+                json={
+                    "request_id": "cont-1",
+                    "context": {},
+                    "snapshot": {"attempt": 1},
+                    "options": {"stream": True, "continuous": True, "prewarm_wait_ms": 2000},
+                },
+            )
+            self.assertEqual(resp.status_code, 200)
+            events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
+        await feeder
+        calls = [e["call"]["arguments"]["path"] for e in events if e["event"] == "tool_call"]
+        self.assertEqual(calls, ["a.py", "b.py"])
+        self.assertEqual([e["attempt"] for e in events if e["event"] == "attempt_done"], [1, 2])
+        self.assertEqual(events[-1]["event"], "done")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -661,7 +661,7 @@ def create_gateway_app(
             upstream_resp = await client.send(upstream_req, stream=True)
         except Exception:
             if is_chat and req_id is not None and is_streaming_chat:
-                control_plane.mark_actor_prefill_ready(req_id)
+                control_plane.mark_actor_stream_ended(req_id)
             raise
         resp_headers = {k: v for k, v in upstream_resp.headers.items() if k.lower() not in HOP_BY_HOP_RESPONSE_HEADERS}
 
@@ -713,7 +713,7 @@ def create_gateway_app(
                         yield buf
             finally:
                 if capture_tokens and req_id is not None:
-                    control_plane.mark_actor_prefill_ready(req_id)
+                    control_plane.mark_actor_stream_ended(req_id)
                 await upstream_resp.aclose()
                 if is_chat:
                     now = time.perf_counter()

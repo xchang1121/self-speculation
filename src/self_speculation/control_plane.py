@@ -322,7 +322,9 @@ class _ActorCacheEntry:
     prompt_text: str | None = None
     generated_ids: list[int] = field(default_factory=list)
     prefill_ready: bool = False
+    stream_ended: bool = False
     prewarm_event: asyncio.Event | None = None
+    token_event: asyncio.Event | None = None
     rendered_bases: dict[str, tuple[InferenceRequest, Any, str]] = field(default_factory=dict)
 
 
@@ -364,8 +366,11 @@ class SnapshotForkRunner:
         self._actors[request_id] = entry
         while len(self._actors) > self.max_cached_bases:
             oldest = self._actors.pop(next(iter(self._actors)))
+            oldest.stream_ended = True
             if oldest.prewarm_event is not None:
                 oldest.prewarm_event.set()
+            if oldest.token_event is not None:
+                oldest.token_event.set()
         return entry
 
     def _wake_prewarm(self, entry: _ActorCacheEntry) -> None:
@@ -373,6 +378,11 @@ class SnapshotForkRunner:
         if entry.prewarm_event is not None:
             entry.prewarm_event.set()
             entry.prewarm_event = None
+
+    def _wake_tokens(self, entry: _ActorCacheEntry) -> None:
+        if entry.token_event is not None:
+            entry.token_event.set()
+            entry.token_event = None
 
     def register_actor_context(
         self, request_id: str, provider_payload: Mapping[str, Any], *, wait_for_prefill: bool = False
@@ -410,6 +420,7 @@ class SnapshotForkRunner:
         if len(entry.generated_ids) < cap:
             entry.generated_ids.extend(int(t) for t in token_ids[: cap - len(entry.generated_ids)])
         self._wake_prewarm(entry)
+        self._wake_tokens(entry)
         return True
 
     def mark_actor_prefill_ready(self, request_id: str) -> None:
@@ -417,11 +428,45 @@ class SnapshotForkRunner:
             if (entry := self._actors.get(normalized)) is not None:
                 self._wake_prewarm(entry)
 
+    def mark_actor_stream_ended(self, request_id: str) -> None:
+        if self.max_cached_bases > 0 and (normalized := str(request_id or "").strip()):
+            if (entry := self._actors.get(normalized)) is not None:
+                entry.stream_ended = True
+                self._wake_prewarm(entry)
+                self._wake_tokens(entry)
+
     def evict_cached_base(self, request_id: str) -> None:
         entry = self._actors.pop(request_id, None)
-        if entry is not None and entry.prewarm_event is not None:
-            entry.prewarm_event.set()
-            entry.prewarm_event = None
+        if entry is not None:
+            entry.stream_ended = True
+            if entry.prewarm_event is not None:
+                entry.prewarm_event.set()
+                entry.prewarm_event = None
+            self._wake_tokens(entry)
+
+    async def wait_for_actor_tokens(self, request_id: str, min_len: int, timeout_s: float) -> int | None:
+        """Wait until the Actor has prefill_ready and more than min_len generated tokens, or ends."""
+        if self.max_cached_bases <= 0:
+            return None
+        deadline = time.perf_counter() + max(0.0, timeout_s)
+        entry = self._actors.get(request_id) or self._touch_actor(request_id)
+        while True:
+            if self._actors.get(request_id) is not entry or entry.stream_ended:
+                return None
+            if entry.request is not None and entry.prefill_ready and len(entry.generated_ids) > min_len:
+                return len(entry.generated_ids)
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                return None
+            event = entry.token_event or asyncio.Event()
+            entry.token_event = event
+            try:
+                await asyncio.wait_for(event.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                return None
+            finally:
+                if entry.token_event is event and not event.is_set():
+                    entry.token_event = None
 
     async def _wait_for_prewarmed_context(self, request_id: str, timeout_s: float) -> None:
         if timeout_s <= 0 or self.max_cached_bases <= 0:
@@ -1314,6 +1359,10 @@ class SelfSpeculationControlPlane:
     def mark_actor_prefill_ready(self, request_id: str) -> None:
         if self.fork_runner is not None and (normalized := str(request_id or "").strip()):
             self.fork_runner.mark_actor_prefill_ready(normalized)
+
+    def mark_actor_stream_ended(self, request_id: str) -> None:
+        if self.fork_runner is not None and (normalized := str(request_id or "").strip()):
+            self.fork_runner.mark_actor_stream_ended(normalized)
             self._signal_actor_id_prefill(normalized)
             if (sig := self._actor_req_prefix_sig.get(normalized)) is not None:
                 if (ev := self._actor_sig_prefill.pop(sig, None)) is not None:
@@ -1607,15 +1656,32 @@ def install_self_speculation_routes(
             return receipt_payload(await _guard(control_plane.fork(payload)))
         from fastapi.responses import StreamingResponse
 
+        continuous = bool(options.get("continuous") is True and control_plane.fork_runner is not None)
         queue: asyncio.Queue[bytes | None] = asyncio.Queue()
         emitted = 0
+        seen_calls: set[bytes] = set()
 
-        def _emit_call(call: ToolCall) -> None:
+        def _serialize_receipt(receipt: DraftReceipt) -> dict[str, Any]:
+            return {
+                "request_id": receipt.request_id,
+                "registered": receipt.registered,
+                "draft_token_count": receipt.draft_token_count,
+                "accepted_token_count": receipt.accepted_token_count,
+                "details": dict(receipt.details),
+            }
+
+        def _emit_call(call: ToolCall, attempt: int | None = None) -> None:
             nonlocal emitted
+            if continuous:
+                sig = json_dumps_bytes({"n": call.name, "a": call.arguments}, sort_keys=True)
+                if sig in seen_calls:
+                    return
+                seen_calls.add(sig)
             queue.put_nowait(
                 json_dumps_bytes({
                     "event": "tool_call",
                     "index": emitted,
+                    **({"attempt": attempt} if attempt is not None else {}),
                     "call": {
                         "name": call.name,
                         "arguments": call.arguments,
@@ -1628,17 +1694,50 @@ def install_self_speculation_routes(
 
         async def _run_fork() -> None:
             try:
-                receipt = await control_plane.fork(payload, on_tool_call=_emit_call)
+                if not continuous:
+                    receipt = await control_plane.fork(payload, on_tool_call=_emit_call)
+                    queue.put_nowait(json_dumps_bytes({"event": "done", "receipt": _serialize_receipt(receipt)}) + b"\n")
+                    return
+                runner = control_plane.fork_runner
+                assert runner is not None
+                req_id = _payload_request_id(payload)
+                raw_wait_ms = options.get("prewarm_wait_ms")
+                wait_s = (
+                    float(raw_wait_ms) / 1000.0
+                    if isinstance(raw_wait_ms, (int, float)) and not isinstance(raw_wait_ms, bool) and raw_wait_ms > 0
+                    else max(runner.prewarm_wait_s, MAX_PREWARM_WAIT_SECONDS)
+                )
+                base_snap = dict(payload.get("snapshot") or {}) if isinstance(payload.get("snapshot"), Mapping) else {}
+                attempt = _positive_integer(base_snap.get("attempt"), field="snapshot.attempt", fallback=1)
+                last_len = 0
+                last_receipt: DraftReceipt | None = None
+                while True:
+                    cur_len = await runner.wait_for_actor_tokens(req_id, last_len, wait_s)
+                    if cur_len is None:
+                        break
+                    last_len = cur_len
+                    step_payload = {**payload, "snapshot": {**base_snap, "attempt": attempt}}
+                    try:
+                        receipt = await control_plane.fork(
+                            step_payload, on_tool_call=lambda call, a=attempt: _emit_call(call, a)
+                        )
+                        last_receipt = receipt
+                        queue.put_nowait(
+                            json_dumps_bytes({
+                                "event": "attempt_done",
+                                "attempt": attempt,
+                                "receipt": _serialize_receipt(receipt),
+                            }) + b"\n"
+                        )
+                    except ControlRequestClosedError:
+                        break
+                    except ValueError:
+                        pass
+                    attempt += 1
                 queue.put_nowait(
                     json_dumps_bytes({
                         "event": "done",
-                        "receipt": {
-                            "request_id": receipt.request_id,
-                            "registered": receipt.registered,
-                            "draft_token_count": receipt.draft_token_count,
-                            "accepted_token_count": receipt.accepted_token_count,
-                            "details": dict(receipt.details),
-                        },
+                        **({"receipt": _serialize_receipt(last_receipt)} if last_receipt is not None else {}),
                     }) + b"\n"
                 )
             except (TypeError, ValueError) as error:
@@ -1678,7 +1777,8 @@ def install_self_speculation_routes(
         cached = bool(runner is not None and runner.max_cached_bases > 0)
         return _json_response({
             "capabilities": {
-                "fork": runner is not None, "fork_stream": runner is not None, "candidates": True,
+                "fork": runner is not None, "fork_stream": runner is not None, "fork_continuous": runner is not None,
+                "candidates": True,
                 "logprobs": bool(runner is not None and runner.engine.capabilities.logprobs), "provider": bool(provider),
             },
             "cached_context": cached, "prewarmed_context": bool(prewarmed_context and cached),
