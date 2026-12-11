@@ -1010,7 +1010,14 @@ class SnapshotForkRunner:
                         alt_map: dict[int, float] = {}
                         if tok_lp is not None and tok_lp.top_logprobs:
                             for k_str, v_lp in tok_lp.top_logprobs.items():
-                                if v_lp is not None and (aid := parse_logprob_token_id(str(k_str))) is not None:
+                                if v_lp is None:
+                                    continue
+                                aid = parse_logprob_token_id(str(k_str))
+                                if aid is None:
+                                    enc = await self._cached_tokenize(str(k_str))
+                                    if len(enc) == 1:
+                                        aid = int(enc[0])
+                                if aid is not None:
                                     alt_map[aid] = float(v_lp)
                         tok_txt = token_text_cache.get(tid)
                         if tok_txt is None:
