@@ -38,6 +38,7 @@ from .control_plane import (
     install_self_speculation_routes,
     parse_logprob_token_id,
     select_logprob_branch_points,
+    trim_close_boundary_steps,
 )
 from .drafts import DraftFeedback
 from .engines import ForkCachePolicy, InferenceEngine, VLLMEngine
@@ -657,16 +658,10 @@ def create_gateway_app(
                         if primary_group is None or primary_group.primary_done.is_set():
                             return
                         if primary_steps:
-                            branch_steps = primary_steps
-                            if close_text:
-                                tail_text = ""
-                                for idx in range(len(branch_steps) - 1, -1, -1):
-                                    tail_text = branch_steps[idx][1] + tail_text
-                                    if close_text in tail_text:
-                                        branch_steps = branch_steps[:idx]
-                                        break
                             primary_group.branches = select_logprob_branch_points(
-                                branch_steps or primary_steps, decode_single_token, limit=DRAFTER_MAX_BRANCHES
+                                trim_close_boundary_steps(primary_steps, close_text),
+                                decode_single_token,
+                                limit=DRAFTER_MAX_BRANCHES,
                             )
                             primary_group.succeeded = bool(primary_group.branches)
                         primary_group.primary_done.set()

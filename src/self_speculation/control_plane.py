@@ -38,7 +38,7 @@ from .engines import (
     verify_fork_cache,
 )
 from .forks import PrefixForkBuilder, PromptRenderer, render_fork_base
-from .models import InferenceRequest, StreamSnapshot, ToolCall, json_dumps_bytes, json_loads
+from .models import InferenceRequest, StreamChunk, StreamSnapshot, ToolCall, json_dumps_bytes, json_loads
 from .protocols import (
     ProfileRegistry,
     ProfileResolution,
@@ -58,6 +58,8 @@ MAX_CACHED_ACTOR_PROMPTS = 32
 MAX_INFLIGHT_ACTOR_REQUESTS = MAX_CACHED_ACTOR_PROMPTS * 4
 INCREMENTAL_TOKENIZE_BACKOFF_TOKENS = 32
 MAX_PREFIX_RING_PER_KEY = 4
+FORK_BRANCH_TOP_LOGPROBS = 5
+FORK_MAX_SECONDARY_BRANCHES = 1
 
 
 class ControlRequestClosedError(RuntimeError):
@@ -570,6 +572,7 @@ class SnapshotForkRunner:
         payload: Mapping[str, Any],
         *,
         on_tool_call: Callable[[ToolCall], None] | None = None,
+        on_secondary_draft: Callable[[DraftRequest], None] | None = None,
     ) -> DraftRequest:
         fork_started_at = time.perf_counter()
         request_id = _payload_request_id(payload)
@@ -701,9 +704,11 @@ class SnapshotForkRunner:
                 if b_idx >= 0:
                     fork_tc_ids = list(suffix_ids[b_idx + len(boundary_ids) :])
                     track_tc_prefix = True
-            extra["prompt_token_ids"] = [*actor_prompt_ids, *gen_ids, *suffix_ids]
+            base_prompt_token_ids = [*actor_prompt_ids, *gen_ids, *suffix_ids]
+            extra["prompt_token_ids"] = base_prompt_token_ids
             used_exact_token_ids = True
         elif self.prompt_token_id_renderer is not None:
+            base_prompt_token_ids = []
             rendered_ids = self.prompt_token_id_renderer(
                 actor_request, continuation.observed_text, continuation.forced_suffix
             )
@@ -713,6 +718,20 @@ class SnapshotForkRunner:
                 extra["prompt_token_ids"] = (
                     rendered_ids if isinstance(rendered_ids, list) else [int(t) for t in rendered_ids]
                 )
+        else:
+            base_prompt_token_ids = []
+
+        collect_logprobs = (
+            used_exact_token_ids
+            and self.engine.capabilities.logprobs
+            and self.token_decoder is not None
+            and temperature == 0.0
+            and on_tool_call is not None
+        )
+        if collect_logprobs:
+            extra.setdefault("logprobs", FORK_BRANCH_TOP_LOGPROBS)
+            extra.setdefault("return_token_ids", True)
+            extra.setdefault("return_tokens_as_token_ids", True)
 
         fork_request = await PrefixForkBuilder(
             forced_prefix=continuation.forced_suffix,
@@ -746,10 +765,50 @@ class SnapshotForkRunner:
         stream_finished = False
         cache_read_tokens = 0
         reported_prompt_tokens: int | None = None
+        primary_token_ids: list[int] = []
+        primary_steps: list[tuple[int, str, float, dict[int, float]]] = []
+        token_text_cache: dict[int, str] = {}
+
+        async def _decode_ids(ids: Sequence[int]) -> str:
+            if not ids or self.token_decoder is None:
+                return ""
+            out = self.token_decoder(list(ids))
+            if inspect.isawaitable(out):
+                out = await out
+            return str(out or "")
+
+        def _decode_single_sync(tid: int) -> str:
+            if (cached := token_text_cache.get(tid)) is not None:
+                return cached
+            if self.token_decoder is None:
+                return ""
+            out = self.token_decoder([tid])
+            if inspect.isawaitable(out):
+                return ""
+            text = str(out or "")
+            token_text_cache[tid] = text
+            return text
+
         try:
             async for chunk in iterator:
                 if track_tc_prefix and chunk.token_ids:
                     fork_tc_ids.extend(chunk.token_ids)
+                if collect_logprobs and not decoded and chunk.token_ids and chunk.logprobs:
+                    for j, raw_tid in enumerate(chunk.token_ids):
+                        tid = int(raw_tid)
+                        primary_token_ids.append(tid)
+                        tok_lp = chunk.logprobs[j] if j < len(chunk.logprobs) else None
+                        chosen_lp = float(tok_lp.logprob) if (tok_lp is not None and tok_lp.logprob is not None) else 0.0
+                        alt_map: dict[int, float] = {}
+                        if tok_lp is not None and tok_lp.top_logprobs:
+                            for k_str, v_lp in tok_lp.top_logprobs.items():
+                                if v_lp is not None and (aid := parse_logprob_token_id(str(k_str))) is not None:
+                                    alt_map[aid] = float(v_lp)
+                        tok_txt = token_text_cache.get(tid)
+                        if tok_txt is None:
+                            tok_txt = await _decode_ids((tid,))
+                            token_text_cache[tid] = tok_txt
+                        primary_steps.append((tid, tok_txt, chosen_lp, alt_map))
                 if used_exact_token_ids:
                     live_entry = self._actors.get(request_id)
                     if live_entry is None:
@@ -887,7 +946,7 @@ class SnapshotForkRunner:
                 "max_context_tokens": context_budget.max_context_tokens,
                 "max_output_tokens": context_budget.max_output_tokens,
             }
-        return await draft_builder.build_for_request(
+        primary_draft = await draft_builder.build_for_request(
             calls,
             request_id=request_id,
             metadata={
@@ -899,6 +958,102 @@ class SnapshotForkRunner:
                 "fork": fork_meta,
             },
         )
+        if (
+            collect_logprobs
+            and primary_steps
+            and base_prompt_token_ids
+            and actor_boundary_pos < 0
+            and self._actors.get(request_id) is not None
+        ):
+            try:
+                for step in primary_steps:
+                    for aid in step[3]:
+                        if aid not in token_text_cache:
+                            token_text_cache[aid] = await _decode_ids((aid,))
+                branches = select_logprob_branch_points(
+                    trim_close_boundary_steps(primary_steps, close_text),
+                    _decode_single_sync,
+                    limit=FORK_MAX_SECONDARY_BRANCHES,
+                )
+                if branches:
+                    pos, alt_id, _alt_text = branches[0]
+                    prefix_toks = [*primary_token_ids[:pos], alt_id]
+                    branch_seed_text = await _decode_ids(prefix_toks)
+                    branch_extra: dict[str, Any] = {"prompt_token_ids": [*base_prompt_token_ids, *prefix_toks]}
+                    if self.engine.capabilities.stop_str_in_output and (close_text or continuation.boundary):
+                        branch_extra["skip_special_tokens"] = False
+                    if len(call_close_ids) == 1:
+                        branch_extra["stop_token_ids"] = [call_close_ids[0]]
+                    elif close_text and self.engine.capabilities.stop_str_in_output:
+                        branch_extra["include_stop_str_in_output"] = True
+                    branch_stop = (close_text,) if (close_text and self.engine.capabilities.stop_str_in_output and len(call_close_ids) != 1) else stop_sequences
+                    branch_req = InferenceRequest(
+                        prompt=base_prompt + continuation.observed_text + continuation.forced_suffix + branch_seed_text,
+                        model=actor_request.model,
+                        request_id=f"{fork_request.request_id}:b0",
+                        parent_request_id=request_id,
+                        max_tokens=min(max_tokens, effective_max_draft_tokens),
+                        temperature=0.0,
+                        stop=branch_stop,
+                        extra=branch_extra,
+                    )
+                    branch_decoder = self.parser_registry.decoder(decoder_name, initial_text=continuation.decoder_prefix)
+                    branch_decoded: list[ToolCall] = list(branch_decoder.feed(StreamChunk(text=branch_seed_text)))
+                    if not branch_decoded:
+                        branch_iter = self.engine.stream(branch_req).__aiter__()
+                        try:
+                            async for bchunk in branch_iter:
+                                live_entry = self._actors.get(request_id)
+                                if live_entry is None:
+                                    break
+                                if boundary_ids and len(live_entry.generated_ids) > last_checked_gen_len:
+                                    prev_len = last_checked_gen_len
+                                    last_checked_gen_len = len(live_entry.generated_ids)
+                                    actor_close_pos, actor_boundary_pos = _boundary_status(
+                                        live_entry.generated_ids, close_ids, boundary_ids,
+                                        close_pos=actor_close_pos, start_from=prev_len,
+                                    )
+                                    if actor_boundary_pos >= 0:
+                                        break
+                                if b_newly := branch_decoder.feed(bchunk):
+                                    branch_decoded.extend(b_newly)
+                                    break
+                            if not branch_decoded and actor_boundary_pos < 0 and self._actors.get(request_id) is not None:
+                                branch_decoded.extend(branch_decoder.finish())
+                        finally:
+                            bclose = getattr(branch_iter, "aclose", None)
+                            if bclose is not None:
+                                await bclose()
+                    if branch_decoded:
+                        branch_calls = _coerce_tool_call_arguments(branch_decoded[:1], actor_request.tools, format_name=format_name)
+                        try:
+                            branch_sig = json_dumps_bytes([(c.name, c.arguments) for c in branch_calls], sort_keys=True)
+                        except (TypeError, ValueError):
+                            branch_sig = json.dumps(
+                                [(c.name, c.arguments) for c in branch_calls],
+                                ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=repr,
+                            ).encode("utf-8")
+                        if branch_sig != raw_sig:
+                            if on_tool_call is not None:
+                                on_tool_call(branch_calls[0])
+                            if on_secondary_draft is not None:
+                                b_cid = "self:b0:" + hashlib.sha256(branch_sig).hexdigest()[:CANDIDATE_ID_HASH_LENGTH]
+                                sec_draft = await draft_builder.build_for_request(
+                                    branch_calls,
+                                    request_id=request_id,
+                                    metadata={
+                                        "candidate_id": b_cid,
+                                        "candidate_index": "self_b0",
+                                        "sources": ("self-speculation",),
+                                        "fork_request_id": branch_req.request_id,
+                                        **({"profile": profile_map} if profile_map is not None else {}),
+                                    },
+                                )
+                                on_secondary_draft(sec_draft)
+                            fork_meta["branch_calls"] = 1
+            except (ControlRequestClosedError, Exception):
+                pass
+        return primary_draft
 
 
 def _find_subsequence(haystack: Sequence[int], needle: Sequence[int], start: int = 0) -> int:
@@ -1032,6 +1187,7 @@ def _chat_template(payload: Mapping[str, Any]) -> str | None:
 class _ControlState:
     external: DraftBundle | None = None
     self_draft: DraftRequest | None = None
+    self_secondary_drafts: tuple[DraftRequest, ...] = ()
     closed: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     active_forks: set[asyncio.Task[DraftRequest]] = field(default_factory=set)
@@ -1474,8 +1630,9 @@ class SelfSpeculationControlPlane:
             if not previous.done():
                 state.superseded_forks.add(previous)
                 previous.cancel()
+        secondary_drafts: list[DraftRequest] = []
         fork_task: asyncio.Task[DraftRequest] = asyncio.create_task(
-            self.fork_runner.run(payload, on_tool_call=on_tool_call)
+            self.fork_runner.run(payload, on_tool_call=on_tool_call, on_secondary_draft=secondary_drafts.append)
         )
         state.active_forks.add(fork_task)
         try:
@@ -1505,6 +1662,7 @@ class SelfSpeculationControlPlane:
                     f"self-speculation fork attempt {attempt} for {request_id!r} was superseded by attempt {state.latest_fork_attempt}"
                 )
             state.self_draft = draft
+            state.self_secondary_drafts = tuple(secondary_drafts)
             options = payload.get("options")
             return await self._commit_bundle(
                 draft.request_id,
@@ -1603,9 +1761,13 @@ class SelfSpeculationControlPlane:
         wait_for_active: bool = True,
     ) -> DraftBundle:
         drafts = list(state.external.drafts if state.external is not None else ())
-        self_id = _draft_identity(state.self_draft) if state.self_draft is not None else None
+        self_ids: set[tuple[object, ...]] = set()
         if state.self_draft is not None:
+            self_ids.add(_draft_identity(state.self_draft))
             drafts.append(state.self_draft)
+        for sec in state.self_secondary_drafts:
+            self_ids.add(_draft_identity(sec))
+            drafts.append(sec)
         distinct: list[DraftRequest] = []
         identities: list[tuple[object, ...]] = []
         positions: dict[tuple[object, ...], int] = {}
@@ -1623,7 +1785,7 @@ class SelfSpeculationControlPlane:
             range(len(distinct)),
             key=lambda i: (
                 0 if len(distinct[i].metadata.get("sources") or ()) > 1
-                else 1 if identities[i] == self_id
+                else 1 if identities[i] in self_ids
                 else 2,
                 i,
             ),
@@ -2021,6 +2183,21 @@ def parse_logprob_token_id(key: str, encode_tokens: Any = None) -> int | None:
     return None
 
 
+def trim_close_boundary_steps(
+    steps: Sequence[tuple[int, str, float, Mapping[int, float]]],
+    close_text: str,
+) -> Sequence[tuple[int, str, float, Mapping[int, float]]]:
+    """Exclude trailing outer close-tag tokens so branch points alter call name or arguments."""
+    if not close_text or not steps:
+        return steps
+    tail_text = ""
+    for idx in range(len(steps) - 1, -1, -1):
+        tail_text = steps[idx][1] + tail_text
+        if close_text in tail_text:
+            return steps[:idx] or steps
+    return steps
+
+
 def select_logprob_branch_points(
     steps: Sequence[tuple[int, str, float, Mapping[int, float]]],
     decode_token: Any,
@@ -2054,4 +2231,5 @@ __all__ = [
     "install_self_speculation_routes",
     "parse_logprob_token_id",
     "select_logprob_branch_points",
+    "trim_close_boundary_steps",
 ]

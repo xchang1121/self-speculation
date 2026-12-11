@@ -555,6 +555,58 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e["attempt"] for e in events if e["event"] == "attempt_done"], [1, 2, 3])
         self.assertEqual(events[-1]["event"], "done")
 
+    async def test_fork_emits_exact_logprob_secondary_branch_and_registers_both_for_d3(self) -> None:
+        from self_speculation.models import TokenLogprob
+
+        class LogprobForkEngine(FakeEngine):
+            def __init__(self) -> None:
+                super().__init__()
+                self.capabilities = EngineCapabilities(
+                    prompt=True, token_ids=True, logprobs=True, prefix_cache=True,
+                    cache_read_reporting=True, stop_str_in_output=True,
+                )
+
+            async def stream(self, request: InferenceRequest) -> AsyncIterator[StreamChunk]:
+                self.requests.append(request)
+                if request.extra.get("logprobs"):
+                    text = 'read","arguments":{"path":"a.py"}}\n</tool_call>'
+                    tids = tuple(ord(ch) for ch in text)
+                    a_idx = text.index("a.py")
+                    lps = []
+                    for i, tid in enumerate(tids):
+                        top = {f"token_id:{tid}": -0.05}
+                        if i == a_idx:
+                            top[f"token_id:{ord('b')}"] = -0.35
+                        lps.append(TokenLogprob(token=f"token_id:{tid}", logprob=-0.05, top_logprobs=top))
+                    yield StreamChunk(text=text, token_ids=tids, logprobs=tuple(lps), finish_reason="stop", usage={"cache_read_tokens": 12})
+                    return
+                tail = '.py"}}\n</tool_call>'
+                yield StreamChunk(text=tail, token_ids=tuple(ord(ch) for ch in tail), finish_reason="stop", usage={"cache_read_tokens": 24})
+
+        engine = LogprobForkEngine()
+        plane, fb = self._plane(engine)
+        plane.fork_runner.token_decoder = lambda ids: "".join(chr(int(t)) for t in ids)
+        plane.register_actor_context("lp-fork-1", {"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "read"}}]}, wait_for_prefill=True)
+        plane.register_actor_token_ids("lp-fork-1", [ord(c) for c in "prompt<think>\n"], prompt_text="prompt<think>\n")
+        plane.append_actor_generated_token_ids("lp-fork-1", [ord(c) for c in "plan"])
+
+        streamed: list[str] = []
+        receipt = await plane.fork(
+            {"request_id": "lp-fork-1", "context": {}, "snapshot": {"attempt": 1}, "options": {"max_calls": 1}},
+            on_tool_call=lambda call: streamed.append(str(call.arguments["path"])),
+        )
+        self.assertTrue(receipt.registered)
+        self.assertEqual(streamed, ["a.py", "b.py"])
+        self.assertEqual(len(engine.requests), 2)
+        base_ids = engine.requests[0].extra["prompt_token_ids"]
+        branch_ids = engine.requests[1].extra["prompt_token_ids"]
+        self.assertEqual(branch_ids[: len(base_ids)], base_ids)
+        self.assertEqual(len(fb.submitted[-1].drafts), 2)
+        self.assertEqual(
+            [d.tool_calls[0].arguments["path"] for d in fb.submitted[-1].drafts],
+            ["a.py", "b.py"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
