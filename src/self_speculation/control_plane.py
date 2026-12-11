@@ -444,6 +444,10 @@ class SnapshotForkRunner:
                 entry.prewarm_event = None
             self._wake_tokens(entry)
 
+    def actor_token_count(self, request_id: str) -> int:
+        entry = self._actors.get(request_id)
+        return len(entry.generated_ids) if entry is not None else 0
+
     async def wait_for_actor_tokens(self, request_id: str, min_len: int, timeout_s: float) -> int | None:
         """Wait until the Actor has prefill_ready and more than min_len generated tokens, or ends."""
         if self.max_cached_bases <= 0:
@@ -1715,12 +1719,13 @@ def install_self_speculation_routes(
                     cur_len = await runner.wait_for_actor_tokens(req_id, last_len, wait_s)
                     if cur_len is None:
                         break
-                    last_len = max(cur_len, cur_len * 2 - 1)
                     step_payload = {**payload, "snapshot": {**base_snap, "attempt": attempt}}
                     try:
                         receipt = await control_plane.fork(
                             step_payload, on_tool_call=lambda call, a=attempt: _emit_call(call, a)
                         )
+                        end_len = runner.actor_token_count(req_id)
+                        last_len = max(cur_len, end_len + max(1, end_len - cur_len))
                         last_receipt = receipt
                         queue.put_nowait(
                             json_dumps_bytes({
@@ -1732,7 +1737,7 @@ def install_self_speculation_routes(
                     except ControlRequestClosedError:
                         break
                     except ValueError:
-                        pass
+                        last_len = max(runner.actor_token_count(req_id), cur_len * 2 - 1)
                     attempt += 1
                 queue.put_nowait(
                     json_dumps_bytes({
