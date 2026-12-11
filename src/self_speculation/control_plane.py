@@ -1715,7 +1715,7 @@ def install_self_speculation_routes(
                     cur_len = await runner.wait_for_actor_tokens(req_id, last_len, wait_s)
                     if cur_len is None:
                         break
-                    last_len = cur_len
+                    last_len = max(cur_len, cur_len * 2 - 1)
                     step_payload = {**payload, "snapshot": {**base_snap, "attempt": attempt}}
                     try:
                         receipt = await control_plane.fork(
