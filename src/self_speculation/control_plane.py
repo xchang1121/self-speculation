@@ -63,6 +63,7 @@ INCREMENTAL_TOKENIZE_CHARS_PER_TOKEN_ESTIMATE = 3
 MAX_PREFIX_RING_PER_KEY = 4
 FORK_BRANCH_TOP_LOGPROBS = 5
 FORK_MAX_SECONDARY_BRANCHES = 2
+CONTINUOUS_FORK_TOKEN_GROWTH_FACTOR = 2
 NON_ACTIONABLE_BRANCH_MARKERS = ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>", "</tool_call>", "</function>")
 
 
@@ -2251,11 +2252,13 @@ def install_self_speculation_routes(
                                 "receipt": _serialize_receipt(receipt),
                             }) + b"\n"
                         )
-                        last_len = cur_len
+                        after_len = max(cur_len, runner.actor_token_count(req_id))
+                        last_len = after_len * CONTINUOUS_FORK_TOKEN_GROWTH_FACTOR
                     except ControlRequestClosedError:
                         break
                     except ValueError:
-                        last_len = max(cur_len, runner.actor_token_count(req_id))
+                        after_len = max(cur_len, runner.actor_token_count(req_id))
+                        last_len = after_len * CONTINUOUS_FORK_TOKEN_GROWTH_FACTOR
                     attempt += 1
                 queue.put_nowait(
                     json_dumps_bytes({
