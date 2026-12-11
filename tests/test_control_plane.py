@@ -534,17 +534,17 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         plane, _ = self._plane(SteppingEngine())
         plane.register_actor_context("cont-1", {"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "read"}}]}, wait_for_prefill=True)
         plane.register_actor_token_ids("cont-1", [1, 2, 3], prompt_text="<think>\n")
-        plane.append_actor_generated_token_ids("cont-1", [10] * 32)
+        plane.append_actor_generated_token_ids("cont-1", [10] * 20)
         app = FastAPI()
         install_self_speculation_routes(app, plane, prewarmed_context=True)
 
         async def _advance_actor() -> None:
             await asyncio.sleep(0.05)
-            # After attempt 1 at len=32, last_len = 32 * 2 = 64. Adding 33 tokens reaches 65 > 64 -> attempt 2.
+            # After attempt 1 at len=20, last_len = 20 * 2 = 40. Adding 21 tokens reaches 41 > 40 -> attempt 2.
             # Note: prewarm_wait_ms=20ms is shorter than 50ms sleep, proving attempt > 1 never spuriously times out.
-            plane.append_actor_generated_token_ids("cont-1", [12] * 33)
+            plane.append_actor_generated_token_ids("cont-1", [12] * 21)
             await asyncio.sleep(0.05)
-            # After attempt 2 at len=65, last_len = 65 * 2 = 130. Emitting </think> (8 tokens -> len=73 <= 130) still wakes immediately!
+            # After attempt 2 at len=41, last_len = 41 * 2 = 82. Emitting </think> (8 tokens -> len=49 <= 82) still wakes immediately!
             plane.append_actor_generated_token_ids("cont-1", tokenize("</think>"))
             await asyncio.sleep(0.05)
             # Emitting tool-call boundary cleanly stops the continuous loop without launching a doomed fork.
@@ -668,7 +668,7 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         install_self_speculation_routes(app, plane, prewarmed_context=True)
         plane.register_actor_context("lp-cont-1", {"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "read"}}]}, wait_for_prefill=True)
         plane.register_actor_token_ids("lp-cont-1", [ord(c) for c in "prompt<think>\n"], prompt_text="prompt<think>\n")
-        plane.append_actor_generated_token_ids("lp-cont-1", [ord(c) for c in "plan" + "x" * 28])
+        plane.append_actor_generated_token_ids("lp-cont-1", [ord(c) for c in "plan"])
 
         async def _driver() -> None:
             await asyncio.wait_for(secondary_started.wait(), timeout=1.0)
@@ -745,10 +745,6 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         plane.append_actor_generated_token_ids("cad-1", [ord(c) for c in "init"])
 
         async def _driver() -> None:
-            # Below CONTINUOUS_FORK_INITIAL_MIN_TOKENS (32), attempt 1 must not fire on bare 4-token prefix.
-            await asyncio.sleep(0.03)
-            self.assertEqual(len(attempts_seen), 0)
-            plane.append_actor_generated_token_ids("cad-1", [ord(c) for c in "x" * 28])
             await asyncio.wait_for(attempt1_done.wait(), timeout=1.0)
             await asyncio.sleep(0.03)
             self.assertEqual(len(attempts_seen), 1)
@@ -894,11 +890,11 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         install_self_speculation_routes(app, plane, prewarmed_context=True)
         plane.register_actor_context("ov-1", {"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "read"}}]}, wait_for_prefill=True)
         plane.register_actor_token_ids("ov-1", [ord(c) for c in "prompt<think>\n"], prompt_text="prompt<think>\n")
-        plane.append_actor_generated_token_ids("ov-1", [ord(c) for c in "plan1" + "x" * 27])
+        plane.append_actor_generated_token_ids("ov-1", [ord(c) for c in "plan1"])
 
         async def _driver() -> None:
             await asyncio.wait_for(sec1_started.wait(), timeout=1.0)
-            plane.append_actor_generated_token_ids("ov-1", [ord(c) for c in "y" * 33])
+            plane.append_actor_generated_token_ids("ov-1", [ord(c) for c in " plan2"])
             # Attempt 2 must start immediately while attempt 1's secondary branch is still running.
             await asyncio.wait_for(attempt2_started.wait(), timeout=1.0)
             sec1_release.set()

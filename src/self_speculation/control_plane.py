@@ -63,7 +63,6 @@ INCREMENTAL_TOKENIZE_CHARS_PER_TOKEN_ESTIMATE = 3
 MAX_PREFIX_RING_PER_KEY = 4
 FORK_BRANCH_TOP_LOGPROBS = 5
 FORK_MAX_SECONDARY_BRANCHES = 2
-CONTINUOUS_FORK_INITIAL_MIN_TOKENS = 32
 CONTINUOUS_FORK_TOKEN_GROWTH_FACTOR = 2
 NON_ACTIONABLE_BRANCH_MARKERS = ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>", "</tool_call>", "</function>")
 
@@ -2223,7 +2222,7 @@ def install_self_speculation_routes(
                 boundary_seqs = await runner.tool_boundary_sequences(payload)
                 woke_on_close = False
                 checked_from = 0
-                last_len = CONTINUOUS_FORK_INITIAL_MIN_TOKENS - 1
+                last_len = 0
                 last_receipt: DraftReceipt | None = None
                 while True:
                     wake_seqs = (*boundary_seqs, *(() if woke_on_close else close_seqs))
