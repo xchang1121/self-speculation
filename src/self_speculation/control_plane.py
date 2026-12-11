@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import math
 import os
 import threading
 import time
@@ -64,6 +65,7 @@ MAX_PREFIX_RING_PER_KEY = 4
 FORK_BRANCH_TOP_LOGPROBS = 5
 FORK_MAX_SECONDARY_BRANCHES = 2
 CONTINUOUS_FORK_ERROR_BACKOFF_FACTOR = 2
+GREEDY_ALT_MAX_LOGPROB = -math.log(2.0)
 NON_ACTIONABLE_BRANCH_MARKERS = ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>", "</tool_call>", "</function>")
 
 
@@ -815,10 +817,10 @@ class SnapshotForkRunner:
         cache_read_tokens = 0
         reported_prompt_tokens: int | None = None
         primary_token_ids: list[int] = []
-        primary_steps: list[tuple[int, str, float, dict[int, float]]] = []
         token_text_cache = self._token_text_cache
-        primary_first_sig: bytes | None = None
-        secondary_task: asyncio.Task[list[tuple[tuple[ToolCall, ...], str]]] | None = None
+        emitted_call_sigs: set[bytes] = set()
+        secondary_tasks: list[asyncio.Task[tuple[tuple[ToolCall, ...], str] | None]] = []
+        secondary_finalized = False
 
         def _calls_sig(items: Sequence[ToolCall]) -> bytes:
             try:
@@ -853,12 +855,19 @@ class SnapshotForkRunner:
                 return ""
             return _cache_token_text(tid, str(out or ""))
 
+        branch_selector = (
+            StreamingLogprobBranchSelector(
+                _decode_single_sync,
+                limit=FORK_MAX_SECONDARY_BRANCHES,
+                close_text=close_text,
+            )
+            if collect_logprobs
+            else None
+        )
+
         async def _run_one_secondary_branch(
             branch_idx: int,
-            pos: int,
-            alt_id: int,
-            toks_snap: list[int],
-            first_sig: bytes,
+            prefix_toks: list[int],
             init_checked: int,
             init_close: int,
             init_boundary: int,
@@ -866,7 +875,6 @@ class SnapshotForkRunner:
             if init_boundary >= 0 or self._actors.get(request_id) is None:
                 return None
             try:
-                prefix_toks = [*toks_snap[:pos], alt_id]
                 branch_seed_text = await _decode_ids(prefix_toks)
                 branch_extra: dict[str, Any] = {"prompt_token_ids": [*base_prompt_token_ids, *prefix_toks]}
                 if self.engine.capabilities.stop_str_in_output and (close_text or continuation.boundary):
@@ -921,87 +929,62 @@ class SnapshotForkRunner:
                 if not branch_decoded:
                     return None
                 branch_calls = _coerce_tool_call_arguments(branch_decoded[:1], actor_request.tools, format_name=format_name)
-                if _calls_sig(branch_calls) == first_sig:
+                branch_sig = _calls_sig(branch_calls)
+                if branch_sig in emitted_call_sigs:
                     return None
+                emitted_call_sigs.add(branch_sig)
                 if on_tool_call is not None:
                     on_tool_call(branch_calls[0])
                 return branch_calls, branch_req.request_id
             except (ControlRequestClosedError, asyncio.CancelledError, Exception):
                 return None
 
-        async def _run_secondary_branches(
-            steps_snap: list[tuple[int, str, float, dict[int, float]]],
-            toks_snap: list[int],
-            first_sig: bytes,
-            init_checked: int,
-            init_close: int,
-            init_boundary: int,
-        ) -> list[tuple[tuple[ToolCall, ...], str]]:
-            if init_boundary >= 0 or self._actors.get(request_id) is None:
-                return []
-            try:
-                for step in steps_snap:
-                    for aid in step[3]:
-                        if aid not in token_text_cache:
-                            _cache_token_text(aid, await _decode_ids((aid,)))
-                branches = select_logprob_branch_points(
-                    trim_close_boundary_steps(steps_snap, close_text),
-                    _decode_single_sync,
-                    limit=FORK_MAX_SECONDARY_BRANCHES,
-                    close_text=close_text,
-                )
-                if not branches:
-                    return []
-                tasks = [
-                    asyncio.create_task(
-                        _run_one_secondary_branch(
-                            idx, pos, alt_id, toks_snap, first_sig, init_checked, init_close, init_boundary
-                        )
-                    )
-                    for idx, (pos, alt_id, _alt_text) in enumerate(branches)
-                ]
-                try:
-                    done = await asyncio.gather(*tasks, return_exceptions=True)
-                except BaseException:
-                    for t in tasks:
-                        if not t.done():
-                            t.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
-                    raise
-                return [item for item in done if isinstance(item, tuple)]
-            except (ControlRequestClosedError, asyncio.CancelledError, Exception):
-                return []
-
-        def _maybe_start_secondary(first_coerced: Sequence[ToolCall]) -> None:
-            nonlocal primary_first_sig, secondary_task
+        def _launch_secondary_branches(branches: Sequence[tuple[int, int, str]]) -> None:
             if (
-                secondary_task is not None
-                or not first_coerced
-                or not collect_logprobs
-                or not primary_steps
-                or not any(len(step[3]) > 1 or any(aid != step[0] for aid in step[3]) for step in primary_steps)
+                not branches
                 or not base_prompt_token_ids
                 or actor_boundary_pos >= 0
                 or self._actors.get(request_id) is None
             ):
                 return
-            primary_first_sig = _calls_sig(first_coerced[:1])
-            secondary_task = asyncio.create_task(
-                _run_secondary_branches(
-                    list(primary_steps),
-                    list(primary_token_ids),
-                    primary_first_sig,
-                    last_checked_gen_len,
-                    actor_close_pos,
-                    actor_boundary_pos,
+            for pos, alt_id, _alt_text in branches:
+                if len(secondary_tasks) >= FORK_MAX_SECONDARY_BRANCHES:
+                    break
+                branch_idx = len(secondary_tasks)
+                prefix_toks = [*primary_token_ids[:pos], alt_id]
+                secondary_tasks.append(
+                    asyncio.create_task(
+                        _run_one_secondary_branch(
+                            branch_idx,
+                            prefix_toks,
+                            last_checked_gen_len,
+                            actor_close_pos,
+                            actor_boundary_pos,
+                        )
+                    )
                 )
-            )
+
+        def _finalize_secondary_branches(first_coerced: Sequence[ToolCall]) -> None:
+            nonlocal secondary_finalized
+            if first_coerced:
+                emitted_call_sigs.add(_calls_sig(first_coerced[:1]))
+            if secondary_finalized or branch_selector is None:
+                return
+            secondary_finalized = True
+            _launch_secondary_branches(branch_selector.finish())
+
+        async def _cancel_secondary_tasks() -> None:
+            pending = [t for t in secondary_tasks if not t.done()]
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
 
         try:
             async for chunk in iterator:
                 if track_tc_prefix and chunk.token_ids:
                     fork_tc_ids.extend(chunk.token_ids)
-                if collect_logprobs and not decoded and chunk.token_ids and chunk.logprobs:
+                if branch_selector is not None and not decoded and chunk.token_ids and chunk.logprobs:
                     for j, raw_tid in enumerate(chunk.token_ids):
                         tid = int(raw_tid)
                         primary_token_ids.append(tid)
@@ -1019,10 +1002,13 @@ class SnapshotForkRunner:
                                         aid = int(enc[0])
                                 if aid is not None:
                                     alt_map[aid] = float(v_lp)
+                                    if aid not in token_text_cache:
+                                        _cache_token_text(aid, await _decode_ids((aid,)))
                         tok_txt = token_text_cache.get(tid)
                         if tok_txt is None:
                             tok_txt = _cache_token_text(tid, await _decode_ids((tid,)))
-                        primary_steps.append((tid, tok_txt, chosen_lp, alt_map))
+                        if certified := branch_selector.feed(tid, tok_txt, chosen_lp, alt_map):
+                            _launch_secondary_branches(certified)
                 if used_exact_token_ids:
                     live_entry = self._actors.get(request_id)
                     if live_entry is None:
@@ -1073,8 +1059,11 @@ class SnapshotForkRunner:
                     )
                     if on_tool_call is not None:
                         for coerced in coerced_batch:
-                            on_tool_call(coerced)
-                    _maybe_start_secondary(coerced_batch)
+                            sig = _calls_sig((coerced,))
+                            if sig not in emitted_call_sigs:
+                                emitted_call_sigs.add(sig)
+                                on_tool_call(coerced)
+                    _finalize_secondary_branches(coerced_batch)
                     last_raw = newly_decoded[-1].raw or ""
                     buf = getattr(decoder, "buffer", "")
                     end_pos = buf.rfind(last_raw) if (last_raw and buf) else -1
@@ -1114,12 +1103,13 @@ class SnapshotForkRunner:
                     )
                     if on_tool_call is not None:
                         for coerced in coerced_tail:
-                            on_tool_call(coerced)
-                    _maybe_start_secondary(coerced_tail)
+                            sig = _calls_sig((coerced,))
+                            if sig not in emitted_call_sigs:
+                                emitted_call_sigs.add(sig)
+                                on_tool_call(coerced)
+                    _finalize_secondary_branches(coerced_tail)
         except BaseException:
-            if secondary_task is not None and not secondary_task.done():
-                secondary_task.cancel()
-                await asyncio.gather(secondary_task, return_exceptions=True)
+            await _cancel_secondary_tasks()
             raise
         finally:
             close = getattr(iterator, "aclose", None)
@@ -1127,9 +1117,7 @@ class SnapshotForkRunner:
                 await close()
 
         if not decoded:
-            if secondary_task is not None and not secondary_task.done():
-                secondary_task.cancel()
-                await asyncio.gather(secondary_task, return_exceptions=True)
+            await _cancel_secondary_tasks()
             raise ValueError("self-speculation fork produced no complete tool call")
         cache_evidence = verify_fork_cache(
             self.engine, self.cache_policy, reused_tokens=cache_read_tokens,
@@ -1192,17 +1180,19 @@ class SnapshotForkRunner:
                 "fork": fork_meta,
             },
         )
-        if secondary_task is not None:
-            active_secondary = secondary_task
+        if secondary_tasks:
+            active_tasks = list(secondary_tasks)
 
             async def _collect_secondary_drafts() -> tuple[DraftRequest, ...]:
                 try:
-                    branch_results = await active_secondary
+                    raw_results = await asyncio.gather(*active_tasks, return_exceptions=True)
                 except BaseException:
-                    if not active_secondary.done():
-                        active_secondary.cancel()
-                        await asyncio.gather(active_secondary, return_exceptions=True)
+                    for t in active_tasks:
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*active_tasks, return_exceptions=True)
                     raise
+                branch_results = [item for item in raw_results if isinstance(item, tuple)]
                 seen_sigs = {raw_sig}
                 drafts: list[DraftRequest] = []
                 for branch_idx, (branch_calls, branch_req_id) in enumerate(branch_results):
@@ -2542,6 +2532,158 @@ def trim_close_boundary_steps(
     return steps
 
 
+class StreamingLogprobBranchSelector:
+    """Exact branch-and-bound online selector for greedy logprob tree branching.
+
+    Under greedy decoding (p_chosen >= p_alt and p_chosen + p_alt <= 1), every
+    future alternative at any step s > t has log-probability <= -ln(2), so its
+    joint prefix score is bounded above by cum_lp(t + 1) - ln(2). Any distinct
+    seen position outside a pending close-tag suffix whose best actionable
+    alternative meets this exact upper bound (and exceeds any held-back suffix
+    position) is provably optimal and emitted immediately while streaming.
+    """
+
+    __slots__ = (
+        "_decode_token",
+        "_limit",
+        "_close_text",
+        "_trim_close",
+        "_cum_lp",
+        "_step_texts",
+        "_pos_best",
+        "_remainder",
+        "_emitted_pos",
+        "_emitted_count",
+        "_finished",
+    )
+
+    def __init__(
+        self, decode_token: Any, *, limit: int, close_text: str = "", trim_close: bool = True
+    ) -> None:
+        self._decode_token = decode_token
+        self._limit = max(0, int(limit))
+        self._close_text = close_text
+        self._trim_close = trim_close
+        self._cum_lp = 0.0
+        self._step_texts: list[str] = []
+        self._pos_best: dict[int, tuple[float, int, int, str]] = {}
+        self._remainder: list[tuple[float, int, int, str]] = []
+        self._emitted_pos: set[int] = set()
+        self._emitted_count = 0
+        self._finished = False
+
+    def _hold_from(self) -> int:
+        n = len(self._step_texts)
+        if not self._close_text or not self._trim_close:
+            return n
+        tail = ""
+        hold = n
+        close_len = len(self._close_text)
+        for idx in range(n - 1, -1, -1):
+            tail = self._step_texts[idx] + tail
+            if self._close_text in tail:
+                return idx
+            if tail and self._close_text.startswith(tail):
+                hold = idx
+            if len(tail) >= close_len:
+                break
+        return hold
+
+    def feed(
+        self,
+        chosen_id: int,
+        chosen_text: str,
+        chosen_lp: float,
+        top_alts: Mapping[int, float],
+        *,
+        certify: bool = True,
+    ) -> list[tuple[int, int, str]]:
+        if self._finished:
+            return []
+        pos = len(self._step_texts)
+        self._step_texts.append(chosen_text)
+        chosen_norm = chosen_text.strip()
+        step_alts: list[tuple[float, int, int, str]] = []
+        for alt_id, alt_lp in top_alts.items():
+            if alt_id == chosen_id:
+                continue
+            alt_text = str(self._decode_token(alt_id) or "")
+            if (
+                not alt_text
+                or alt_text.strip() == chosen_norm
+                or (self._close_text and self._close_text in alt_text)
+                or any(marker in alt_text for marker in NON_ACTIONABLE_BRANCH_MARKERS)
+            ):
+                continue
+            step_alts.append((self._cum_lp + float(alt_lp), pos, alt_id, alt_text))
+        if step_alts:
+            step_alts.sort(key=lambda item: item[0], reverse=True)
+            self._pos_best[pos] = step_alts[0]
+            if len(step_alts) > 1:
+                self._remainder.extend(step_alts[1:])
+        self._cum_lp += min(0.0, float(chosen_lp))
+        if not certify or self._emitted_count >= self._limit or not self._pos_best:
+            return []
+        hold = self._hold_from()
+        blocked_ub = self._cum_lp + GREEDY_ALT_MAX_LOGPROB
+        for p, item in self._pos_best.items():
+            if p >= hold and p not in self._emitted_pos and item[0] > blocked_ub:
+                blocked_ub = item[0]
+        ready = [
+            item
+            for p, item in self._pos_best.items()
+            if p < hold and p not in self._emitted_pos and item[0] >= blocked_ub
+        ]
+        if not ready:
+            return []
+        ready.sort(key=lambda item: (-item[0], item[1]))
+        out: list[tuple[int, int, str]] = []
+        for _, p, alt_id, alt_text in ready:
+            if self._emitted_count >= self._limit:
+                break
+            self._emitted_pos.add(p)
+            self._emitted_count += 1
+            out.append((p, alt_id, alt_text))
+        return out
+
+    def finish(self) -> list[tuple[int, int, str]]:
+        if self._finished:
+            return []
+        self._finished = True
+        if self._emitted_count >= self._limit or not self._step_texts:
+            return []
+        trimmed_len = len(self._step_texts)
+        if self._close_text and self._trim_close:
+            tail = ""
+            for idx in range(trimmed_len - 1, -1, -1):
+                tail = self._step_texts[idx] + tail
+                if self._close_text in tail:
+                    trimmed_len = idx if idx > 0 else trimmed_len
+                    break
+        remaining_best = [
+            item
+            for p, item in self._pos_best.items()
+            if p < trimmed_len and p not in self._emitted_pos
+        ]
+        remaining_best.sort(key=lambda item: (-item[0], item[1]))
+        out: list[tuple[int, int, str]] = []
+        for _, p, alt_id, alt_text in remaining_best:
+            if self._emitted_count >= self._limit:
+                return out
+            self._emitted_pos.add(p)
+            self._emitted_count += 1
+            out.append((p, alt_id, alt_text))
+        if self._emitted_count < self._limit and self._remainder:
+            extras = [item for item in self._remainder if item[1] < trimmed_len]
+            extras.sort(key=lambda item: (-item[0], item[1]))
+            for _, p, alt_id, alt_text in extras:
+                if self._emitted_count >= self._limit:
+                    break
+                self._emitted_count += 1
+                out.append((p, alt_id, alt_text))
+        return out
+
+
 def select_logprob_branch_points(
     steps: Sequence[tuple[int, str, float, Mapping[int, float]]],
     decode_token: Any,
@@ -2552,40 +2694,10 @@ def select_logprob_branch_points(
     """Rank distinct actionable single-token branch points by exact joint prefix log-probability."""
     if limit <= 0 or not steps:
         return []
-    cum_lp = 0.0
-    scored: list[tuple[float, int, int, str]] = []
-    for pos, (chosen_id, chosen_text, chosen_lp, top_alts) in enumerate(steps):
-        chosen_norm = chosen_text.strip()
-        for alt_id, alt_lp in top_alts.items():
-            if alt_id == chosen_id:
-                continue
-            alt_text = str(decode_token(alt_id) or "")
-            if (
-                not alt_text
-                or alt_text.strip() == chosen_norm
-                or (close_text and close_text in alt_text)
-                or any(marker in alt_text for marker in NON_ACTIONABLE_BRANCH_MARKERS)
-            ):
-                continue
-            scored.append((cum_lp + float(alt_lp), pos, alt_id, alt_text))
-        cum_lp += float(chosen_lp)
-    scored.sort(key=lambda item: item[0], reverse=True)
-    # Maximize decision-position coverage first (one top alternative per distinct token position),
-    # filling remaining slots from runner-up alternatives only if fewer than `limit` positions exist.
-    selected: list[tuple[int, int, str]] = []
-    remainder: list[tuple[int, int, str]] = []
-    seen_positions: set[int] = set()
-    for _, pos, alt_id, alt_text in scored:
-        entry = (pos, alt_id, alt_text)
-        if pos not in seen_positions:
-            seen_positions.add(pos)
-            selected.append(entry)
-            if len(selected) >= limit:
-                return selected
-        else:
-            remainder.append(entry)
-    selected.extend(remainder[: limit - len(selected)])
-    return selected
+    selector = StreamingLogprobBranchSelector(decode_token, limit=limit, close_text=close_text, trim_close=False)
+    for chosen_id, chosen_text, chosen_lp, top_alts in steps:
+        selector.feed(chosen_id, chosen_text, chosen_lp, top_alts, certify=False)
+    return selector.finish()
 
 
 __all__ = [
@@ -2593,6 +2705,7 @@ __all__ = [
     "ControlRequestClosedError",
     "SelfSpeculationControlPlane",
     "SnapshotForkRunner",
+    "StreamingLogprobBranchSelector",
     "install_self_speculation_routes",
     "parse_logprob_token_id",
     "select_logprob_branch_points",

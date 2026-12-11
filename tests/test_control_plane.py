@@ -937,6 +937,58 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
             [(1, 4, "545"), (0, 2, "pytest"), (1, 5, "555")],
         )
 
+    def test_streaming_logprob_branch_selector_matches_offline_and_certifies_early(self) -> None:
+        import math
+        import random
+        from self_speculation.control_plane import (
+            StreamingLogprobBranchSelector,
+            select_logprob_branch_points,
+            trim_close_boundary_steps,
+        )
+
+        vocab = {i: f"t{i}" for i in range(1, 30)}
+        vocab[30] = "</"
+        vocab[31] = "tool_call"
+        vocab[32] = ">"
+        rng = random.Random(42)
+        for _ in range(100):
+            length = rng.randint(2, 14)
+            steps = []
+            for _ in range(length):
+                chosen = rng.randint(1, 20)
+                p_chosen = rng.uniform(0.35, 0.99)
+                rem = 1.0 - p_chosen
+                alts: dict[int, float] = {chosen: math.log(p_chosen)}
+                for _ in range(rng.randint(0, 3)):
+                    aid = rng.randint(1, 29)
+                    if aid in alts or rem <= 1e-4:
+                        continue
+                    p_alt = rng.uniform(1e-4, min(p_chosen, rem))
+                    alts[aid] = math.log(p_alt)
+                    rem -= p_alt
+                steps.append((chosen, vocab[chosen], math.log(p_chosen), alts))
+            steps.extend([
+                (30, "</", math.log(0.9), {30: math.log(0.9), 21: math.log(0.05)}),
+                (31, "tool_call", math.log(0.99), {31: math.log(0.99)}),
+                (32, ">", math.log(0.99), {32: math.log(0.99), 22: math.log(0.01)}),
+            ])
+            limit = rng.randint(1, 5)
+            expected = select_logprob_branch_points(
+                trim_close_boundary_steps(steps, "</tool_call>"), vocab.get, limit=limit, close_text="</tool_call>"
+            )
+            selector = StreamingLogprobBranchSelector(vocab.get, limit=limit, close_text="</tool_call>")
+            actual: list[tuple[int, int, str]] = []
+            for step in steps:
+                actual.extend(selector.feed(*step))
+            actual.extend(selector.finish())
+            self.assertEqual(actual, expected)
+
+        # High-entropy split certifies immediately before later tokens arrive.
+        early_sel = StreamingLogprobBranchSelector(vocab.get, limit=2, close_text="</tool_call>")
+        self.assertEqual(early_sel.feed(1, "t1", math.log(0.99), {1: math.log(0.99), 2: math.log(0.01)}), [])
+        certified = early_sel.feed(3, "t3", math.log(0.55), {3: math.log(0.55), 4: math.log(0.40)})
+        self.assertEqual(certified, [(1, 4, "t4")])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -34,12 +34,11 @@ from .control_plane import (
     CandidateBundleBuilder,
     SelfSpeculationControlPlane,
     SnapshotForkRunner,
+    StreamingLogprobBranchSelector,
     _coerce_tool_call_arguments,
     _trailing_exited_tool_calls,
     install_self_speculation_routes,
     parse_logprob_token_id,
-    select_logprob_branch_points,
-    trim_close_boundary_steps,
 )
 from .drafts import DraftFeedback
 from .engines import ForkCachePolicy, InferenceEngine, VLLMEngine
@@ -118,9 +117,10 @@ class _DrafterBranchGroup:
 
     created_at: float
     prompt_ids: list[int]
-    primary_done: asyncio.Event
+    changed: asyncio.Condition
     primary_token_ids: list[int]
-    branches: list[tuple[int, int, str]]
+    branches: list[tuple[tuple[int, ...], str]]
+    primary_done: bool = False
     next_branch: int = 0
     succeeded: bool = False
     failed: bool = False
@@ -584,7 +584,7 @@ def create_gateway_app(
                 now_mono = time.perf_counter()
                 expired_keys = [
                     k for k, g in drafter_branch_groups.items()
-                    if (now_mono - g.created_at) > DRAFTER_BRANCH_CACHE_TTL_S and g.primary_done.is_set()
+                    if (now_mono - g.created_at) > DRAFTER_BRANCH_CACHE_TTL_S and g.primary_done
                 ]
                 for k in expired_keys:
                     drafter_branch_groups.pop(k, None)
@@ -594,7 +594,7 @@ def create_gateway_app(
                     primary_group = _DrafterBranchGroup(
                         created_at=now_mono,
                         prompt_ids=list(raw_prompt),
-                        primary_done=asyncio.Event(),
+                        changed=asyncio.Condition(),
                         primary_token_ids=[],
                         branches=[],
                     )
@@ -610,15 +610,20 @@ def create_gateway_app(
                     # Release any prefill gate before waiting so siblings can never deadlock on primary.
                     release_prefill(False)
                     release_prefill = lambda _warmed=False: None
-                    try:
-                        await asyncio.wait_for(existing_group.primary_done.wait(), timeout=config.fork_timeout_s)
-                    except asyncio.TimeoutError:
-                        pass
-                    if existing_group.succeeded and existing_group.next_branch < len(existing_group.branches):
-                        b_idx = existing_group.next_branch
-                        existing_group.next_branch += 1
-                        pos, alt_id, _alt_text = existing_group.branches[b_idx]
-                        prefix_toks = [*existing_group.primary_token_ids[:pos], alt_id]
+                    b_idx = existing_group.next_branch
+                    existing_group.next_branch += 1
+                    deadline = time.perf_counter() + config.fork_timeout_s
+                    async with existing_group.changed:
+                        while len(existing_group.branches) <= b_idx and not existing_group.primary_done:
+                            remaining = deadline - time.perf_counter()
+                            if remaining <= 0:
+                                break
+                            try:
+                                await asyncio.wait_for(existing_group.changed.wait(), timeout=remaining)
+                            except asyncio.TimeoutError:
+                                break
+                    if b_idx < len(existing_group.branches):
+                        prefix_toks, _alt_text = existing_group.branches[b_idx]
                         comp_body["prompt"] = [*existing_group.prompt_ids, *prefix_toks]
                         comp_body["temperature"] = 0.0
                         if (close_text := kv_plan.get("close_text") or "") and "stop" not in comp_body:
@@ -627,9 +632,9 @@ def create_gateway_app(
                             close_ids = kv_plan.get("close_token_ids") or ()
                             if len(close_ids) == 1 and "stop_token_ids" not in comp_body:
                                 comp_body["stop_token_ids"] = [close_ids[0]]
-                        branch_seed_text = tokenizer.decode(prefix_toks, skip_special_tokens=False)
+                        branch_seed_text = tokenizer.decode(list(prefix_toks), skip_special_tokens=False)
                         branch_mode = f"branch_{b_idx}"
-                    elif existing_group.primary_done.is_set() and not existing_group.succeeded and not existing_group.failed:
+                    elif existing_group.primary_done and not existing_group.branches and not existing_group.failed:
                         async def empty_branch_stream():
                             chat_id = f"chatcmpl-kv-{uuid.uuid4().hex[:CHAT_COMPLETION_ID_HEX_LENGTH]}"
                             yield _sse_frame(chat_id, int(time.time()), kv_plan["model"], [{"index": 0, "delta": {}, "finish_reason": "stop"}])
@@ -653,7 +658,9 @@ def create_gateway_app(
             except Exception:
                 if primary_group is not None:
                     primary_group.failed = True
-                    primary_group.primary_done.set()
+                    primary_group.primary_done = True
+                    async with primary_group.changed:
+                        primary_group.changed.notify_all()
                 release_prefill(False)
                 raise
             if comp_resp.status_code != 200 and primary_group is not None:
@@ -661,7 +668,9 @@ def create_gateway_app(
                 for opt in ("logprobs", "return_token_ids", "return_tokens_as_token_ids"):
                     comp_body.pop(opt, None)
                 primary_group.failed = True
-                primary_group.primary_done.set()
+                primary_group.primary_done = True
+                async with primary_group.changed:
+                    primary_group.changed.notify_all()
                 primary_group = None
                 branch_mode = "independent"
                 comp_req = client.build_request(
@@ -694,22 +703,42 @@ def create_gateway_app(
                         kv_plan.get("inner_prefix") or "",
                     )
                     early_stop = False
-                    primary_steps: list[tuple[int, str, float, dict[int, float]]] = []
+                    early_branches = 0
+                    branch_selector = (
+                        StreamingLogprobBranchSelector(
+                            decode_single_token,
+                            limit=DRAFTER_MAX_BRANCHES,
+                            close_text=close_text,
+                        )
+                        if primary_group is not None
+                        else None
+                    )
 
-                    def _publish_branches() -> None:
-                        if primary_group is None or primary_group.primary_done.is_set():
+                    async def _emit_certified(certified: Sequence[tuple[int, int, str]]) -> None:
+                        nonlocal early_branches
+                        if primary_group is None or primary_group.primary_done or not certified:
                             return
-                        if primary_steps:
-                            primary_group.branches = select_logprob_branch_points(
-                                trim_close_boundary_steps(primary_steps, close_text),
-                                decode_single_token,
-                                limit=DRAFTER_MAX_BRANCHES,
-                                close_text=close_text,
-                            )
+                        for pos, alt_id, alt_text in certified:
+                            prefix_toks = tuple([*primary_group.primary_token_ids[:pos], alt_id])
+                            primary_group.branches.append((prefix_toks, alt_text))
+                            early_branches += 1
+                        primary_group.succeeded = bool(primary_group.branches)
+                        async with primary_group.changed:
+                            primary_group.changed.notify_all()
+
+                    async def _publish_branches() -> None:
+                        if primary_group is None or primary_group.primary_done:
+                            return
+                        if branch_selector is not None and primary_group.primary_token_ids:
+                            for pos, alt_id, alt_text in branch_selector.finish():
+                                prefix_toks = tuple([*primary_group.primary_token_ids[:pos], alt_id])
+                                primary_group.branches.append((prefix_toks, alt_text))
                             primary_group.succeeded = bool(primary_group.branches)
                         else:
                             primary_group.failed = True
-                        primary_group.primary_done.set()
+                        primary_group.primary_done = True
+                        async with primary_group.changed:
+                            primary_group.changed.notify_all()
 
                     try:
                         if branch_seed_text:
@@ -747,12 +776,13 @@ def create_gateway_app(
                                         last_usage = obj["usage"]
                                     choices = obj.get("choices") or ()
                                     choice0 = choices[0] if choices and isinstance(choices[0], dict) else None
-                                    if choice0 is not None and primary_group is not None and not primary_group.primary_done.is_set():
+                                    if choice0 is not None and primary_group is not None and not primary_group.primary_done and branch_selector is not None:
                                         tids = choice0.get("token_ids") or ()
                                         lp_obj = choice0.get("logprobs")
                                         if tids and isinstance(lp_obj, Mapping):
                                             tok_lps = lp_obj.get("token_logprobs") or ()
                                             top_lps = lp_obj.get("top_logprobs") or ()
+                                            newly_certified: list[tuple[int, int, str]] = []
                                             for j, raw_tid in enumerate(tids):
                                                 tid = int(raw_tid)
                                                 primary_group.primary_token_ids.append(tid)
@@ -762,7 +792,10 @@ def create_gateway_app(
                                                 for k_str, v_lp in alts_raw.items():
                                                     if v_lp is not None and (aid := parse_logprob_token_id(str(k_str), encode_draft)) is not None:
                                                         alt_map[aid] = float(v_lp)
-                                                primary_steps.append((tid, decode_single_token(tid), chosen_lp, alt_map))
+                                                if cert := branch_selector.feed(tid, decode_single_token(tid), chosen_lp, alt_map):
+                                                    newly_certified.extend(cert)
+                                            if newly_certified:
+                                                await _emit_certified(newly_certified)
                                     if choice0 is not None and (txt := choice0.get("text") or ""):
                                         raw_text_parts.append(txt)
                                         if newly := decoder.feed(StreamChunk(text=txt)):
@@ -773,7 +806,7 @@ def create_gateway_app(
                                             )
                                             for frame in frames:
                                                 yield frame
-                                            _publish_branches()
+                                            await _publish_branches()
                                             if single_call and emitted_calls >= 1:
                                                 early_stop = True
                                                 break
@@ -817,7 +850,7 @@ def create_gateway_app(
                             yield _sse_frame(chat_id, created, plan_model, [], usage=last_usage)
                         yield b"data: [DONE]\n\n"
                     finally:
-                        _publish_branches()
+                        await _publish_branches()
                         release_prefill(first_at is not None)
                         await comp_resp.aclose()
                         now = time.perf_counter()
@@ -828,11 +861,15 @@ def create_gateway_app(
                             "total_ms": round((now - t_start) * 1000, 2), "calls": emitted_calls,
                             "early_stop": early_stop,
                             "single_call": single_call,
+                            **({"early_branches": early_branches} if branch_mode == "primary" else {}),
                         })
 
                 return StreamingResponse(kv_chat_stream(), status_code=200, headers=comp_headers, media_type="text/event-stream")
             if primary_group is not None:
-                primary_group.primary_done.set()
+                primary_group.failed = True
+                primary_group.primary_done = True
+                async with primary_group.changed:
+                    primary_group.changed.notify_all()
             release_prefill(False)
             await comp_resp.aclose()
 

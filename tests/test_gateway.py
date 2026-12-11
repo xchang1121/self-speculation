@@ -438,6 +438,56 @@ class GatewayTest(unittest.TestCase):
             self.assertEqual(empty_calls, 1)
             self.assertTrue(any(e.get("event") == "drafter_kv_shared" and e.get("branch_mode") == "skipped_empty" for e in events3))
 
+            # Certified split token wakes branch_0 BEFORE primary finishes streaming.
+            branch_started = asyncio.Event()
+            release_primary_tail = asyncio.Event()
+            primary_text_head = "read>\n<parameter=path>\na"
+            primary_text_tail = ".py\n</parameter>\n</function>\n</tool_call>"
+
+            class _TwoStagePrimaryStream(httpx.AsyncByteStream):
+                async def __aiter__(self):
+                    import math
+                    head_tids = [ord(ch) for ch in primary_text_head]
+                    a_idx = len(head_tids) - 1
+                    tok_lps = [math.log(0.99)] * len(head_tids)
+                    top_lps: list[dict[str, float]] = [{f"token_id:{t}": math.log(0.99)} for t in head_tids]
+                    tok_lps[a_idx] = math.log(0.55)
+                    top_lps[a_idx] = {f"token_id:{ord('a')}": math.log(0.55), f"token_id:{ord('b')}": math.log(0.40)}
+                    chunk1 = {"choices": [{"text": primary_text_head, "token_ids": head_tids, "logprobs": {"token_logprobs": tok_lps, "top_logprobs": top_lps}}]}
+                    yield f"data: {json.dumps(chunk1)}\n\n".encode("utf-8")
+                    await asyncio.wait_for(release_primary_tail.wait(), timeout=2.0)
+                    tail_tids = [ord(ch) for ch in primary_text_tail]
+                    chunk2 = {"choices": [{"text": primary_text_tail, "token_ids": tail_tids, "logprobs": {"token_logprobs": [math.log(0.99)] * len(tail_tids), "top_logprobs": [{f"token_id:{t}": math.log(0.99)} for t in tail_tids]}}]}
+                    yield f"data: {json.dumps(chunk2)}\n\ndata: [DONE]\n\n".encode("utf-8")
+
+            def early_branch_handler(request: httpx.Request) -> httpx.Response:
+                payload = json.loads(request.content.decode("utf-8"))
+                if request.url.path == "/v1/completions":
+                    if payload.get("logprobs"):
+                        return httpx.Response(200, stream=_TwoStagePrimaryStream(), headers={"content-type": "text/event-stream"})
+                    branch_started.set()
+                    release_primary_tail.set()
+                    sse = f'data: {json.dumps({"choices": [{"text": primary_text_tail}]})}\n\ndata: [DONE]\n\n'
+                    return httpx.Response(200, stream=_AsyncSSEStream(sse.encode("utf-8")), headers={"content-type": "text/event-stream"})
+                return httpx.Response(404)
+
+            app4, cp4, events4 = self._make_gateway(early_branch_handler)
+            cp4.register_actor_context("req-early", {"model": "Qwen/Qwen3.5-35B-A3B", "messages": t1_msgs, "tools": tools, "chat_template_kwargs": {"enable_thinking": True}}, wait_for_prefill=True)
+            cp4.register_actor_token_ids("req-early", [ord(c) for c in long_prompt], prompt_text=long_prompt)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app4), base_url="http://test") as c4:
+                early_reqs = [
+                    {
+                        "model": "Qwen/Qwen3.5-35B-A3B", "stream": True, "messages": t1_msgs, "tools": tools,
+                        "tool_choice": "required", "temperature": 0.0 if i == 0 else 0.4,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    }
+                    for i in range(2)
+                ]
+                early_resps = await asyncio.gather(*(c4.post("/v1/chat/completions", json=b) for b in early_reqs))
+                self.assertEqual([r.status_code for r in early_resps], [200, 200])
+            self.assertTrue(branch_started.is_set())
+            self.assertTrue(any(e.get("event") == "drafter_kv_shared" and e.get("early_branches", 0) >= 1 for e in events4))
+
         asyncio.run(_run())
 
 
