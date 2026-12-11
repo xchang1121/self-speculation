@@ -2161,7 +2161,7 @@ def install_self_speculation_routes(
                             step_payload, on_tool_call=lambda call, a=attempt: _emit_call(call, a)
                         )
                         end_len = runner.actor_token_count(req_id)
-                        last_len = max(cur_len, end_len + max(1, end_len - cur_len, cur_len >> 1))
+                        last_len = max(cur_len, end_len + max(1, end_len - cur_len))
                         last_receipt = receipt
                         queue.put_nowait(
                             json_dumps_bytes({
@@ -2173,7 +2173,8 @@ def install_self_speculation_routes(
                     except ControlRequestClosedError:
                         break
                     except ValueError:
-                        last_len = max(runner.actor_token_count(req_id), cur_len * 2 - 1)
+                        end_len = runner.actor_token_count(req_id)
+                        last_len = max(cur_len, end_len + max(1, end_len - cur_len))
                     attempt += 1
                 queue.put_nowait(
                     json_dumps_bytes({
