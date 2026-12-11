@@ -670,6 +670,7 @@ def create_gateway_app(
                                 trim_close_boundary_steps(primary_steps, close_text),
                                 decode_single_token,
                                 limit=DRAFTER_MAX_BRANCHES,
+                                close_text=close_text,
                             )
                             primary_group.succeeded = bool(primary_group.branches)
                         primary_group.primary_done.set()

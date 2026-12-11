@@ -59,7 +59,8 @@ MAX_INFLIGHT_ACTOR_REQUESTS = MAX_CACHED_ACTOR_PROMPTS * 4
 INCREMENTAL_TOKENIZE_BACKOFF_TOKENS = 32
 MAX_PREFIX_RING_PER_KEY = 4
 FORK_BRANCH_TOP_LOGPROBS = 5
-FORK_MAX_SECONDARY_BRANCHES = 1
+FORK_MAX_SECONDARY_BRANCHES = 2
+NON_ACTIONABLE_BRANCH_MARKERS = ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>", "</tool_call>", "</function>")
 
 
 class ControlRequestClosedError(RuntimeError):
@@ -769,7 +770,7 @@ class SnapshotForkRunner:
         primary_steps: list[tuple[int, str, float, dict[int, float]]] = []
         token_text_cache: dict[int, str] = {}
         primary_first_sig: bytes | None = None
-        secondary_task: asyncio.Task[tuple[tuple[ToolCall, ...], str] | None] | None = None
+        secondary_task: asyncio.Task[list[tuple[tuple[ToolCall, ...], str]]] | None = None
 
         def _calls_sig(items: Sequence[ToolCall]) -> bytes:
             try:
@@ -800,8 +801,10 @@ class SnapshotForkRunner:
             token_text_cache[tid] = text
             return text
 
-        async def _run_secondary_branch(
-            steps_snap: list[tuple[int, str, float, dict[int, float]]],
+        async def _run_one_secondary_branch(
+            branch_idx: int,
+            pos: int,
+            alt_id: int,
             toks_snap: list[int],
             first_sig: bytes,
             init_checked: int,
@@ -811,18 +814,6 @@ class SnapshotForkRunner:
             if init_boundary >= 0 or self._actors.get(request_id) is None:
                 return None
             try:
-                for step in steps_snap:
-                    for aid in step[3]:
-                        if aid not in token_text_cache:
-                            token_text_cache[aid] = await _decode_ids((aid,))
-                branches = select_logprob_branch_points(
-                    trim_close_boundary_steps(steps_snap, close_text),
-                    _decode_single_sync,
-                    limit=FORK_MAX_SECONDARY_BRANCHES,
-                )
-                if not branches:
-                    return None
-                pos, alt_id, _alt_text = branches[0]
                 prefix_toks = [*toks_snap[:pos], alt_id]
                 branch_seed_text = await _decode_ids(prefix_toks)
                 branch_extra: dict[str, Any] = {"prompt_token_ids": [*base_prompt_token_ids, *prefix_toks]}
@@ -840,7 +831,7 @@ class SnapshotForkRunner:
                 branch_req = InferenceRequest(
                     prompt=base_prompt + continuation.observed_text + continuation.forced_suffix + branch_seed_text,
                     model=actor_request.model,
-                    request_id=f"{fork_request.request_id}:b0",
+                    request_id=f"{fork_request.request_id}:b{branch_idx}",
                     parent_request_id=request_id,
                     max_tokens=min(max_tokens, effective_max_draft_tokens),
                     temperature=0.0,
@@ -886,6 +877,49 @@ class SnapshotForkRunner:
             except (ControlRequestClosedError, asyncio.CancelledError, Exception):
                 return None
 
+        async def _run_secondary_branches(
+            steps_snap: list[tuple[int, str, float, dict[int, float]]],
+            toks_snap: list[int],
+            first_sig: bytes,
+            init_checked: int,
+            init_close: int,
+            init_boundary: int,
+        ) -> list[tuple[tuple[ToolCall, ...], str]]:
+            if init_boundary >= 0 or self._actors.get(request_id) is None:
+                return []
+            try:
+                for step in steps_snap:
+                    for aid in step[3]:
+                        if aid not in token_text_cache:
+                            token_text_cache[aid] = await _decode_ids((aid,))
+                branches = select_logprob_branch_points(
+                    trim_close_boundary_steps(steps_snap, close_text),
+                    _decode_single_sync,
+                    limit=FORK_MAX_SECONDARY_BRANCHES,
+                    close_text=close_text,
+                )
+                if not branches:
+                    return []
+                tasks = [
+                    asyncio.create_task(
+                        _run_one_secondary_branch(
+                            idx, pos, alt_id, toks_snap, first_sig, init_checked, init_close, init_boundary
+                        )
+                    )
+                    for idx, (pos, alt_id, _alt_text) in enumerate(branches)
+                ]
+                try:
+                    done = await asyncio.gather(*tasks, return_exceptions=True)
+                except BaseException:
+                    for t in tasks:
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    raise
+                return [item for item in done if isinstance(item, tuple)]
+            except (ControlRequestClosedError, asyncio.CancelledError, Exception):
+                return []
+
         def _maybe_start_secondary(first_coerced: Sequence[ToolCall]) -> None:
             nonlocal primary_first_sig, secondary_task
             if (
@@ -900,7 +934,7 @@ class SnapshotForkRunner:
                 return
             primary_first_sig = _calls_sig(first_coerced[:1])
             secondary_task = asyncio.create_task(
-                _run_secondary_branch(
+                _run_secondary_branches(
                     list(primary_steps),
                     list(primary_token_ids),
                     primary_first_sig,
@@ -1086,26 +1120,31 @@ class SnapshotForkRunner:
             },
         )
         if secondary_task is not None:
-            branch_result = await secondary_task
-            if branch_result is not None:
-                branch_calls, branch_req_id = branch_result
+            branch_results = await secondary_task
+            seen_sigs = {raw_sig}
+            branch_count = 0
+            for branch_idx, (branch_calls, branch_req_id) in enumerate(branch_results):
                 branch_sig = _calls_sig(branch_calls)
-                if branch_sig != raw_sig:
-                    if on_secondary_draft is not None:
-                        b_cid = "self:b0:" + hashlib.sha256(branch_sig).hexdigest()[:CANDIDATE_ID_HASH_LENGTH]
-                        sec_draft = await draft_builder.build_for_request(
-                            branch_calls,
-                            request_id=request_id,
-                            metadata={
-                                "candidate_id": b_cid,
-                                "candidate_index": "self_b0",
-                                "sources": ("self-speculation",),
-                                "fork_request_id": branch_req_id,
-                                **({"profile": profile_map} if profile_map is not None else {}),
-                            },
-                        )
-                        on_secondary_draft(sec_draft)
-                    fork_meta["branch_calls"] = 1
+                if branch_sig in seen_sigs:
+                    continue
+                seen_sigs.add(branch_sig)
+                branch_count += 1
+                if on_secondary_draft is not None:
+                    b_cid = f"self:b{branch_idx}:" + hashlib.sha256(branch_sig).hexdigest()[:CANDIDATE_ID_HASH_LENGTH]
+                    sec_draft = await draft_builder.build_for_request(
+                        branch_calls,
+                        request_id=request_id,
+                        metadata={
+                            "candidate_id": b_cid,
+                            "candidate_index": f"self_b{branch_idx}",
+                            "sources": ("self-speculation",),
+                            "fork_request_id": branch_req_id,
+                            **({"profile": profile_map} if profile_map is not None else {}),
+                        },
+                    )
+                    on_secondary_draft(sec_draft)
+            if branch_count:
+                fork_meta["branch_calls"] = branch_count
         return primary_draft
 
 
@@ -2294,8 +2333,9 @@ def select_logprob_branch_points(
     decode_token: Any,
     *,
     limit: int,
+    close_text: str = "",
 ) -> list[tuple[int, int, str]]:
-    """Rank distinct single-token branch points by exact joint prefix log-probability."""
+    """Rank distinct actionable single-token branch points by exact joint prefix log-probability."""
     if limit <= 0 or not steps:
         return []
     cum_lp = 0.0
@@ -2306,7 +2346,12 @@ def select_logprob_branch_points(
             if alt_id == chosen_id:
                 continue
             alt_text = str(decode_token(alt_id) or "")
-            if not alt_text or alt_text.strip() == chosen_norm:
+            if (
+                not alt_text
+                or alt_text.strip() == chosen_norm
+                or (close_text and close_text in alt_text)
+                or any(marker in alt_text for marker in NON_ACTIONABLE_BRANCH_MARKERS)
+            ):
                 continue
             scored.append((cum_lp + float(alt_lp), pos, alt_id, alt_text))
         cum_lp += float(chosen_lp)
