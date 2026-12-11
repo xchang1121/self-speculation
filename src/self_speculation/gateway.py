@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from .control_plane import (
+    MAX_CACHED_TOKEN_TEXTS,
     CandidateBundleBuilder,
     SelfSpeculationControlPlane,
     SnapshotForkRunner,
@@ -341,7 +342,18 @@ def create_gateway_app(
         )
 
     encode_draft = build_special_tag_encoder(tokenizer)
-    decode_single_token = lambda tid: tokenizer.decode([int(tid)], skip_special_tokens=False)
+    single_token_cache: dict[int, str] = {}
+
+    def decode_single_token(tid: int) -> str:
+        key = int(tid)
+        if (cached := single_token_cache.get(key)) is not None:
+            return cached
+        text = str(tokenizer.decode([key], skip_special_tokens=False) or "")
+        if len(single_token_cache) >= MAX_CACHED_TOKEN_TEXTS:
+            single_token_cache.clear()
+        single_token_cache[key] = text
+        return text
+
     actor_template_kwargs: dict[str, dict[str, Any]] = {}
     base_str_len_cache: dict[str, tuple[str, int]] = {}
     drafter_branch_groups: dict[tuple[tuple[str, bytes], str], _DrafterBranchGroup] = {}

@@ -780,7 +780,7 @@ class SnapshotForkRunner:
         fork_request = await PrefixForkBuilder(
             forced_prefix=continuation.forced_suffix,
             base_prompt=base_prompt,
-            max_tokens=min(max_tokens, effective_max_draft_tokens),
+            max_tokens=max_tokens,
             temperature=temperature,
             stop=stop_sequences,
             extra=extra,
@@ -881,7 +881,7 @@ class SnapshotForkRunner:
                     model=actor_request.model,
                     request_id=f"{fork_request.request_id}:b{branch_idx}",
                     parent_request_id=request_id,
-                    max_tokens=min(max_tokens, effective_max_draft_tokens),
+                    max_tokens=max_tokens,
                     temperature=0.0,
                     stop=branch_stop,
                     extra=branch_extra,
@@ -1086,7 +1086,7 @@ class SnapshotForkRunner:
                 if decoded and not stream_finished and (self.cache_policy != "required" or cache_read_tokens > 0):
                     if (
                         (max_calls is not None and len(decoded) >= max_calls)
-                        or decoded_tokens >= effective_max_draft_tokens
+                        or decoded_tokens >= max_tokens
                         or _trailing_exited_tool_calls(
                             trailing_after_call, continuation.boundary, close_text, inner_prefix
                         )

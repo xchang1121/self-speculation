@@ -803,6 +803,29 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(chunks_yielded, 2)
         self.assertEqual(decode_calls, cached_count)
 
+    async def test_fork_generation_max_tokens_independent_of_d3_draft_cap(self) -> None:
+        long_path = "x" * 64 + ".py"
+        engine = FakeEngine([
+            StreamChunk(
+                text=f'read","arguments":{{"path":"{long_path}"}}}}\n</tool_call>',
+                token_ids=tuple(range(1, 90)),
+                finish_reason="stop",
+                usage={"cache_read_tokens": 20, "prompt_tokens": 30},
+            )
+        ])
+        plane, fb = self._plane(engine, max_draft_tokens=16)
+        receipt = await plane.fork({
+            "request_id": "decouple-1",
+            "context": {"prompt": "<|im_start|>assistant\n<think>\n"},
+            "snapshot": {"generated_text": "check file"},
+            "options": {"max_tokens": 512, "max_draft_tokens": 16},
+        })
+        self.assertTrue(receipt.registered)
+        # D1 fork requests full max_tokens while D3 draft stays capped at max_draft_tokens.
+        self.assertEqual(engine.requests[0].max_tokens, 512)
+        self.assertEqual(fb.submitted[-1].drafts[0].tool_calls[0].arguments["path"], long_path)
+        self.assertLessEqual(len(fb.submitted[-1].drafts[0].token_ids), 16)
+
 
 if __name__ == "__main__":
     unittest.main()
