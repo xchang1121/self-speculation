@@ -756,6 +756,53 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         await driver
         self.assertEqual([e["call"]["arguments"]["path"] for e in events if e["event"] == "tool_call"], ["a.py", "b.py"])
 
+    async def test_fork_stops_early_on_unmatched_close_tag_and_caches_token_texts(self) -> None:
+        from self_speculation.models import TokenLogprob
+        chunks_yielded = 0
+
+        class UnmatchedCloseEngine(FakeEngine):
+            def stream(self, request: InferenceRequest):
+                self.requests.append(request)
+                return self._gen()
+
+            async def _gen(self):
+                nonlocal chunks_yielded
+                for part in ("not_valid_json</tool_call>", "\nHere is prose", " more prose" * 20):
+                    chunks_yielded += 1
+                    tids = tuple(ord(ch) for ch in part)
+                    lps = tuple(TokenLogprob(token=f"token_id:{t}", logprob=-0.1, top_logprobs={}) for t in tids)
+                    yield StreamChunk(text=part, token_ids=tids, logprobs=lps, usage={"cache_read_tokens": 8})
+
+        engine = UnmatchedCloseEngine()
+        plane, _fb = self._plane(engine)
+        decode_calls = 0
+
+        def counting_decoder(ids: Sequence[int]) -> str:
+            nonlocal decode_calls
+            decode_calls += 1
+            return "".join(chr(int(t)) for t in ids)
+
+        plane.fork_runner.token_decoder = counting_decoder
+        plane.register_actor_context(
+            "early-stop-1",
+            {"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "read"}}]},
+            wait_for_prefill=True,
+        )
+        plane.register_actor_token_ids("early-stop-1", [ord(c) for c in "prompt<think>\n"], prompt_text="prompt<think>\n")
+        plane.append_actor_generated_token_ids("early-stop-1", [ord(c) for c in "plan"])
+        with self.assertRaisesRegex(ValueError, "no complete tool call"):
+            await plane.fork({"request_id": "early-stop-1", "context": {}, "snapshot": {"attempt": 1}, "options": {}}, on_tool_call=lambda _c: None)
+        # Stopped as soon as non-tool prose followed </tool_call>, before consuming trailing chunks.
+        self.assertEqual(chunks_yielded, 2)
+        self.assertGreater(len(plane.fork_runner._token_text_cache), 0)
+        cached_count = decode_calls
+        # Second fork on same tokens reuses ForkRunner._token_text_cache instead of re-decoding individual tokens.
+        chunks_yielded = 0
+        with self.assertRaisesRegex(ValueError, "no complete tool call"):
+            await plane.fork({"request_id": "early-stop-1", "context": {}, "snapshot": {"attempt": 2}, "options": {}}, on_tool_call=lambda _c: None)
+        self.assertEqual(chunks_yielded, 2)
+        self.assertEqual(decode_calls, cached_count)
+
 
 if __name__ == "__main__":
     unittest.main()

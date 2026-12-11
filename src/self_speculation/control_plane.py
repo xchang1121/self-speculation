@@ -53,6 +53,7 @@ ACTOR_PROMPT_TAIL_CHARS = 192
 CANDIDATE_ID_HASH_LENGTH = 16
 MAX_CACHED_BOUNDARIES = 64
 MAX_CACHED_TOKEN_SEQUENCES = 256
+MAX_CACHED_TOKEN_TEXTS = 65536
 DEFAULT_MAX_GENERATED_TOKENS = 131072
 MAX_CACHED_ACTOR_PROMPTS = 32
 MAX_INFLIGHT_ACTOR_REQUESTS = MAX_CACHED_ACTOR_PROMPTS * 4
@@ -354,6 +355,7 @@ class SnapshotForkRunner:
     prewarm_wait_s: float = 0.0
     _actors: dict[str, _ActorCacheEntry] = field(default_factory=dict, init=False, repr=False)
     _token_seq_cache: dict[str, tuple[int, ...]] = field(default_factory=dict, init=False, repr=False)
+    _token_text_cache: dict[int, str] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.max_draft_tokens <= 0:
@@ -803,13 +805,14 @@ class SnapshotForkRunner:
         output_chunks = 0
         decoded_tokens = 0
         trailing_after_call = ""
+        unmatched_close_tail = ""
         stopped_early = False
         stream_finished = False
         cache_read_tokens = 0
         reported_prompt_tokens: int | None = None
         primary_token_ids: list[int] = []
         primary_steps: list[tuple[int, str, float, dict[int, float]]] = []
-        token_text_cache: dict[int, str] = {}
+        token_text_cache = self._token_text_cache
         primary_first_sig: bytes | None = None
         secondary_task: asyncio.Task[list[tuple[tuple[ToolCall, ...], str]]] | None = None
 
@@ -830,6 +833,12 @@ class SnapshotForkRunner:
                 out = await out
             return str(out or "")
 
+        def _cache_token_text(tid: int, text: str) -> str:
+            if len(token_text_cache) >= MAX_CACHED_TOKEN_TEXTS and tid not in token_text_cache:
+                token_text_cache.clear()
+            token_text_cache[tid] = text
+            return text
+
         def _decode_single_sync(tid: int) -> str:
             if (cached := token_text_cache.get(tid)) is not None:
                 return cached
@@ -838,9 +847,7 @@ class SnapshotForkRunner:
             out = self.token_decoder([tid])
             if inspect.isawaitable(out):
                 return ""
-            text = str(out or "")
-            token_text_cache[tid] = text
-            return text
+            return _cache_token_text(tid, str(out or ""))
 
         async def _run_one_secondary_branch(
             branch_idx: int,
@@ -932,7 +939,7 @@ class SnapshotForkRunner:
                 for step in steps_snap:
                     for aid in step[3]:
                         if aid not in token_text_cache:
-                            token_text_cache[aid] = await _decode_ids((aid,))
+                            _cache_token_text(aid, await _decode_ids((aid,)))
                 branches = select_logprob_branch_points(
                     trim_close_boundary_steps(steps_snap, close_text),
                     _decode_single_sync,
@@ -1002,8 +1009,7 @@ class SnapshotForkRunner:
                                     alt_map[aid] = float(v_lp)
                         tok_txt = token_text_cache.get(tid)
                         if tok_txt is None:
-                            tok_txt = await _decode_ids((tid,))
-                            token_text_cache[tid] = tok_txt
+                            tok_txt = _cache_token_text(tid, await _decode_ids((tid,)))
                         primary_steps.append((tid, tok_txt, chosen_lp, alt_map))
                 if used_exact_token_ids:
                     live_entry = self._actors.get(request_id)
@@ -1061,8 +1067,22 @@ class SnapshotForkRunner:
                     buf = getattr(decoder, "buffer", "")
                     end_pos = buf.rfind(last_raw) if (last_raw and buf) else -1
                     trailing_after_call = buf[end_pos + len(last_raw) :] if end_pos >= 0 else ""
+                    unmatched_close_tail = ""
                 elif decoded:
                     trailing_after_call += chunk.text
+                elif close_text and not stream_finished:
+                    if unmatched_close_tail:
+                        unmatched_close_tail += chunk.text
+                    else:
+                        buf = getattr(decoder, "buffer", "")
+                        close_pos = buf.rfind(close_text) if buf else -1
+                        if close_pos >= 0:
+                            unmatched_close_tail = buf[close_pos:]
+                    if unmatched_close_tail and _trailing_exited_tool_calls(
+                        unmatched_close_tail, continuation.boundary, close_text, inner_prefix
+                    ):
+                        stopped_early = True
+                        break
                 if decoded and not stream_finished and (self.cache_policy != "required" or cache_read_tokens > 0):
                     if (
                         (max_calls is not None and len(decoded) >= max_calls)
