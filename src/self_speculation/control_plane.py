@@ -599,6 +599,7 @@ class SnapshotForkRunner:
         *,
         on_tool_call: Callable[[ToolCall], None] | None = None,
         on_secondary_draft: Callable[[DraftRequest], None] | None = None,
+        on_secondary_task: Callable[[asyncio.Task[tuple[DraftRequest, ...]]], None] | None = None,
     ) -> DraftRequest:
         fork_started_at = time.perf_counter()
         request_id = _payload_request_id(payload)
@@ -1145,31 +1146,48 @@ class SnapshotForkRunner:
             },
         )
         if secondary_task is not None:
-            branch_results = await secondary_task
-            seen_sigs = {raw_sig}
-            branch_count = 0
-            for branch_idx, (branch_calls, branch_req_id) in enumerate(branch_results):
-                branch_sig = _calls_sig(branch_calls)
-                if branch_sig in seen_sigs:
-                    continue
-                seen_sigs.add(branch_sig)
-                branch_count += 1
-                if on_secondary_draft is not None:
+            active_secondary = secondary_task
+
+            async def _collect_secondary_drafts() -> tuple[DraftRequest, ...]:
+                try:
+                    branch_results = await active_secondary
+                except BaseException:
+                    if not active_secondary.done():
+                        active_secondary.cancel()
+                        await asyncio.gather(active_secondary, return_exceptions=True)
+                    raise
+                seen_sigs = {raw_sig}
+                drafts: list[DraftRequest] = []
+                for branch_idx, (branch_calls, branch_req_id) in enumerate(branch_results):
+                    branch_sig = _calls_sig(branch_calls)
+                    if branch_sig in seen_sigs:
+                        continue
+                    seen_sigs.add(branch_sig)
                     b_cid = f"self:b{branch_idx}:" + hashlib.sha256(branch_sig).hexdigest()[:CANDIDATE_ID_HASH_LENGTH]
-                    sec_draft = await draft_builder.build_for_request(
-                        branch_calls,
-                        request_id=request_id,
-                        metadata={
-                            "candidate_id": b_cid,
-                            "candidate_index": f"self_b{branch_idx}",
-                            "sources": ("self-speculation",),
-                            "fork_request_id": branch_req_id,
-                            **({"profile": profile_map} if profile_map is not None else {}),
-                        },
+                    drafts.append(
+                        await draft_builder.build_for_request(
+                            branch_calls,
+                            request_id=request_id,
+                            metadata={
+                                "candidate_id": b_cid,
+                                "candidate_index": f"self_b{branch_idx}",
+                                "sources": ("self-speculation",),
+                                "fork_request_id": branch_req_id,
+                                **({"profile": profile_map} if profile_map is not None else {}),
+                            },
+                        )
                     )
-                    on_secondary_draft(sec_draft)
-            if branch_count:
-                fork_meta["branch_calls"] = branch_count
+                return tuple(drafts)
+
+            if on_secondary_task is not None:
+                on_secondary_task(asyncio.create_task(_collect_secondary_drafts()))
+            else:
+                sec_drafts = await _collect_secondary_drafts()
+                if on_secondary_draft is not None:
+                    for sec_draft in sec_drafts:
+                        on_secondary_draft(sec_draft)
+                if sec_drafts:
+                    fork_meta["branch_calls"] = len(sec_drafts)
         return primary_draft
 
 
@@ -1309,6 +1327,7 @@ class _ControlState:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     active_forks: set[asyncio.Task[DraftRequest]] = field(default_factory=set)
     superseded_forks: set[asyncio.Task[DraftRequest]] = field(default_factory=set)
+    secondary_tasks: set[asyncio.Task[None]] = field(default_factory=set)
     pending_feedback_tasks: set[asyncio.Task[None]] = field(default_factory=set)
     last_submitted_key: tuple[Any, ...] | None = None
     last_submitted_receipt: DraftReceipt | None = None
@@ -1765,14 +1784,28 @@ class SelfSpeculationControlPlane:
             if not previous.done():
                 state.superseded_forks.add(previous)
                 previous.cancel()
+        for previous_sec in tuple(state.secondary_tasks):
+            if not previous_sec.done():
+                previous_sec.cancel()
+        options = payload.get("options")
+        defer_secondary = isinstance(options, Mapping) and bool(options.get("continuous", False))
         secondary_drafts: list[DraftRequest] = []
+        deferred_secondary: list[asyncio.Task[tuple[DraftRequest, ...]]] = []
         fork_task: asyncio.Task[DraftRequest] = asyncio.create_task(
-            self.fork_runner.run(payload, on_tool_call=on_tool_call, on_secondary_draft=secondary_drafts.append)
+            self.fork_runner.run(
+                payload,
+                on_tool_call=on_tool_call,
+                on_secondary_draft=None if defer_secondary else secondary_drafts.append,
+                on_secondary_task=deferred_secondary.append if defer_secondary else None,
+            )
         )
         state.active_forks.add(fork_task)
         try:
             draft = await fork_task
         except asyncio.CancelledError as error:
+            for sec_task in deferred_secondary:
+                if not sec_task.done():
+                    sec_task.cancel()
             if not fork_task.done():
                 fork_task.cancel()
                 await asyncio.gather(fork_task, return_exceptions=True)
@@ -1786,19 +1819,28 @@ class SelfSpeculationControlPlane:
                     f"self-speculation fork for {request_id!r} was superseded"
                 ) from error
             raise
+        except BaseException:
+            for sec_task in deferred_secondary:
+                if not sec_task.done():
+                    sec_task.cancel()
+            raise
         finally:
             state.active_forks.discard(fork_task)
             state.superseded_forks.discard(fork_task)
 
         async with state.lock:
-            self._ensure_open(request_id, state)
-            if attempt < state.latest_fork_attempt:
+            if state.closed or self._states.get(request_id) is not state or attempt < state.latest_fork_attempt:
+                for sec_task in deferred_secondary:
+                    if not sec_task.done():
+                        sec_task.cancel()
+                self._ensure_open(request_id, state)
                 raise ControlRequestClosedError(
                     f"self-speculation fork attempt {attempt} for {request_id!r} was superseded by attempt {state.latest_fork_attempt}"
                 )
             state.self_draft = draft
             state.self_secondary_drafts = tuple(secondary_drafts)
-            options = payload.get("options")
+            for sec_task in deferred_secondary:
+                self._schedule_secondary_drafts(request_id, state, sec_task, attempt)
             return await self._commit_bundle(
                 draft.request_id,
                 state,
@@ -1807,6 +1849,40 @@ class SelfSpeculationControlPlane:
                 attempt=attempt,
                 fallback_tokens=len(draft.token_ids),
             )
+
+    def _schedule_secondary_drafts(
+        self,
+        request_id: str,
+        state: _ControlState,
+        sec_task: asyncio.Task[tuple[DraftRequest, ...]],
+        attempt: int,
+    ) -> None:
+        async def _apply() -> None:
+            try:
+                sec_drafts = await sec_task
+            except BaseException:
+                if not sec_task.done():
+                    sec_task.cancel()
+                    await asyncio.gather(sec_task, return_exceptions=True)
+                return
+            if not sec_drafts:
+                return
+            async with state.lock:
+                if (
+                    state.closed
+                    or self._states.get(request_id) is not state
+                    or attempt < state.latest_fork_attempt
+                ):
+                    return
+                state.self_secondary_drafts = sec_drafts
+                combined = self._combined(request_id, state, wait_for_active=False)
+                reg_key = _bundle_registration_key(combined)
+                if state.last_submitted_key != reg_key:
+                    self._schedule_background_feedback(request_id, state, combined, reg_key, attempt)
+
+        task = asyncio.create_task(_apply())
+        state.secondary_tasks.add(task)
+        task.add_done_callback(state.secondary_tasks.discard)
 
     def _schedule_background_feedback(
         self,
@@ -1849,6 +1925,7 @@ class SelfSpeculationControlPlane:
         request_id = request_id.strip()
         if not request_id:
             raise ValueError("request_id must not be empty")
+        pending_secondary: tuple[asyncio.Task[None], ...] = ()
         pending_feedback: tuple[asyncio.Task[None], ...] = ()
         async with self._states_lock:
             state = self._states.pop(request_id, None)
@@ -1857,6 +1934,10 @@ class SelfSpeculationControlPlane:
                 for task in tuple(state.active_forks):
                     if not task.done():
                         task.cancel()
+                pending_secondary = tuple(state.secondary_tasks)
+                for sec_task in pending_secondary:
+                    if not sec_task.done():
+                        sec_task.cancel()
                 pending_feedback = tuple(state.pending_feedback_tasks)
                 for fb_task in pending_feedback:
                     if not fb_task.done():
@@ -1865,6 +1946,8 @@ class SelfSpeculationControlPlane:
             self._closed_requests[request_id] = None
             while len(self._closed_requests) > self._max_closed_requests:
                 del self._closed_requests[next(iter(self._closed_requests))]
+        if pending_secondary:
+            await asyncio.gather(*pending_secondary, return_exceptions=True)
         if pending_feedback:
             await asyncio.gather(*pending_feedback, return_exceptions=True)
         if self.fork_runner is not None:
@@ -1996,6 +2079,7 @@ def install_self_speculation_routes(
 
         continuous = bool(options.get("continuous") is True and control_plane.fork_runner is not None)
         queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+        stream_closed = False
         emitted = 0
         seen_calls: set[bytes] = set()
 
@@ -2010,6 +2094,8 @@ def install_self_speculation_routes(
 
         def _emit_call(call: ToolCall, attempt: int | None = None) -> None:
             nonlocal emitted
+            if stream_closed:
+                return
             if continuous:
                 sig = json_dumps_bytes({"n": call.name, "a": call.arguments}, sort_keys=True)
                 if sig in seen_calls:
@@ -2104,6 +2190,8 @@ def install_self_speculation_routes(
             except Exception as error:
                 queue.put_nowait(json_dumps_bytes({"event": "error", "status": 503, "detail": str(error)}) + b"\n")
             finally:
+                nonlocal stream_closed
+                stream_closed = True
                 queue.put_nowait(None)
 
         task = asyncio.create_task(_run_fork())

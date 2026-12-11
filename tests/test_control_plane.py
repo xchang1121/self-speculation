@@ -609,6 +609,83 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
             ["a.py", "b.py"],
         )
 
+    async def test_continuous_fork_decouples_slow_secondary_branch_and_updates_d3(self) -> None:
+        import json
+        from fastapi import FastAPI
+        from httpx import ASGITransport, AsyncClient
+        from self_speculation.models import TokenLogprob
+
+        secondary_gate = asyncio.Event()
+        secondary_started = asyncio.Event()
+
+        class SlowSecondaryEngine(FakeEngine):
+            def __init__(self) -> None:
+                super().__init__()
+                self.capabilities = EngineCapabilities(
+                    prompt=True, token_ids=True, logprobs=True, prefix_cache=True,
+                    cache_read_reporting=True, stop_str_in_output=True,
+                )
+
+            async def stream(self, request: InferenceRequest) -> AsyncIterator[StreamChunk]:
+                self.requests.append(request)
+                if request.extra.get("logprobs"):
+                    text = 'read","arguments":{"path":"a.py"}}\n</tool_call>'
+                    tids = tuple(ord(ch) for ch in text)
+                    a_idx = text.index("a.py")
+                    lps = [
+                        TokenLogprob(
+                            token=f"token_id:{tid}",
+                            logprob=-0.05,
+                            top_logprobs={f"token_id:{tid}": -0.05, **({f"token_id:{ord('b')}": -0.35} if i == a_idx else {})},
+                        )
+                        for i, tid in enumerate(tids)
+                    ]
+                    yield StreamChunk(text=text, token_ids=tids, logprobs=tuple(lps), finish_reason="stop", usage={"cache_read_tokens": 12})
+                    return
+                secondary_started.set()
+                await secondary_gate.wait()
+                tail = '.py"}}\n</tool_call>'
+                yield StreamChunk(text=tail, token_ids=tuple(ord(ch) for ch in tail), finish_reason="stop", usage={"cache_read_tokens": 24})
+
+        engine = SlowSecondaryEngine()
+        plane, fb = self._plane(engine)
+        plane.fork_runner.token_decoder = lambda ids: "".join(chr(int(t)) for t in ids)
+        app = FastAPI()
+        install_self_speculation_routes(app, plane, prewarmed_context=True)
+        plane.register_actor_context("lp-cont-1", {"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "read"}}]}, wait_for_prefill=True)
+        plane.register_actor_token_ids("lp-cont-1", [ord(c) for c in "prompt<think>\n"], prompt_text="prompt<think>\n")
+        plane.append_actor_generated_token_ids("lp-cont-1", [ord(c) for c in "plan"])
+
+        async def _driver() -> None:
+            await asyncio.wait_for(secondary_started.wait(), timeout=1.0)
+            while not fb.submitted:
+                await asyncio.sleep(0.005)
+            self.assertEqual([d.tool_calls[0].arguments["path"] for d in fb.submitted[-1].drafts], ["a.py"])
+            secondary_gate.set()
+            deadline = asyncio.get_running_loop().time() + 1.0
+            while len(fb.submitted[-1].drafts) < 2 and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.005)
+            plane.mark_actor_stream_ended("lp-cont-1")
+
+        driver = asyncio.create_task(_driver())
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/self-speculation/fork",
+                json={
+                    "request_id": "lp-cont-1",
+                    "context": {},
+                    "snapshot": {"attempt": 1},
+                    "options": {"stream": True, "continuous": True, "max_calls": 1, "prewarm_wait_ms": 20},
+                },
+            )
+            self.assertEqual(resp.status_code, 200)
+            events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
+        await driver
+
+        self.assertEqual([e["event"] for e in events[:3]], ["tool_call", "attempt_done", "tool_call"])
+        self.assertEqual([e["call"]["arguments"]["path"] for e in events if e["event"] == "tool_call"], ["a.py", "b.py"])
+        self.assertEqual([d.tool_calls[0].arguments["path"] for d in fb.submitted[-1].drafts], ["a.py", "b.py"])
+
 
 if __name__ == "__main__":
     unittest.main()
