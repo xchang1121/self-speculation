@@ -417,6 +417,27 @@ class GatewayTest(unittest.TestCase):
             self.assertEqual(seen_logprobs, [False])
             self.assertTrue(any(e.get("event") == "drafter_kv_shared" and e.get("branch_mode") == "single" for e in events2))
 
+            # When primary completes cleanly with no branch points, siblings short-circuit without duplicating upstream calls.
+            empty_calls = 0
+            def empty_primary_handler(request: httpx.Request) -> httpx.Response:
+                nonlocal empty_calls
+                if request.url.path == "/v1/completions":
+                    empty_calls += 1
+                    sse = f'data: {json.dumps({"choices": [{"text": "done", "token_ids": [ord("d")], "logprobs": {"token_logprobs": [-0.01], "top_logprobs": [{"token_id:100": -0.01}]}}]})}\n\ndata: [DONE]\n\n'
+                    return httpx.Response(200, stream=_AsyncSSEStream(sse.encode("utf-8")), headers={"content-type": "text/event-stream"})
+                return httpx.Response(404)
+
+            app3, cp3, events3 = self._make_gateway(empty_primary_handler)
+            cp3.register_actor_context("req-e", {"model": "Qwen/Qwen3.5-35B-A3B", "messages": t1_msgs, "tools": tools, "chat_template_kwargs": {"enable_thinking": True}}, wait_for_prefill=True)
+            cp3.register_actor_token_ids("req-e", [ord(c) for c in long_prompt], prompt_text=long_prompt)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app3), base_url="http://test") as c3:
+                req_json = {"model": "Qwen/Qwen3.5-35B-A3B", "stream": True, "messages": t1_msgs, "tools": tools, "tool_choice": "required", "chat_template_kwargs": {"enable_thinking": False}}
+                r1 = await c3.post("/v1/chat/completions", json=req_json, headers={"x-speculation-branches": "3"})
+                r2 = await c3.post("/v1/chat/completions", json=req_json, headers={"x-speculation-branches": "3"})
+                self.assertEqual((r1.status_code, r2.status_code), (200, 200))
+            self.assertEqual(empty_calls, 1)
+            self.assertTrue(any(e.get("event") == "drafter_kv_shared" and e.get("branch_mode") == "skipped_empty" for e in events3))
+
         asyncio.run(_run())
 
 

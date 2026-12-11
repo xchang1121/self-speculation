@@ -123,6 +123,7 @@ class _DrafterBranchGroup:
     branches: list[tuple[int, int, str]]
     next_branch: int = 0
     succeeded: bool = False
+    failed: bool = False
 
 
 def make_jsonl_event_sink(path: Path) -> EventSink:
@@ -610,7 +611,7 @@ def create_gateway_app(
                     release_prefill(False)
                     release_prefill = lambda _warmed=False: None
                     try:
-                        await asyncio.wait_for(existing_group.primary_done.wait(), timeout=config.prewarm_wait_s)
+                        await asyncio.wait_for(existing_group.primary_done.wait(), timeout=config.fork_timeout_s)
                     except asyncio.TimeoutError:
                         pass
                     if existing_group.succeeded and existing_group.next_branch < len(existing_group.branches):
@@ -628,6 +629,19 @@ def create_gateway_app(
                                 comp_body["stop_token_ids"] = [close_ids[0]]
                         branch_seed_text = tokenizer.decode(prefix_toks, skip_special_tokens=False)
                         branch_mode = f"branch_{b_idx}"
+                    elif existing_group.primary_done.is_set() and not existing_group.succeeded and not existing_group.failed:
+                        async def empty_branch_stream():
+                            chat_id = f"chatcmpl-kv-{uuid.uuid4().hex[:CHAT_COMPLETION_ID_HEX_LENGTH]}"
+                            yield _sse_frame(chat_id, int(time.time()), kv_plan["model"], [{"index": 0, "delta": {}, "finish_reason": "stop"}])
+                            yield b"data: [DONE]\n\n"
+                            emit({
+                                "event": "drafter_kv_shared", "cache_mode": kv_plan["cache_mode"],
+                                "branch_mode": "skipped_empty",
+                                "ttft_ms": None,
+                                "total_ms": round((time.perf_counter() - t_start) * 1000, 2), "calls": 0,
+                                "early_stop": True, "single_call": True,
+                            })
+                        return StreamingResponse(empty_branch_stream(), status_code=200, media_type="text/event-stream")
 
             comp_req = client.build_request(
                 "POST", OPENAI_API_PREFIX + "/completions",
@@ -638,6 +652,7 @@ def create_gateway_app(
                 comp_resp = await client.send(comp_req, stream=True)
             except Exception:
                 if primary_group is not None:
+                    primary_group.failed = True
                     primary_group.primary_done.set()
                 release_prefill(False)
                 raise
@@ -645,6 +660,7 @@ def create_gateway_app(
                 await comp_resp.aclose()
                 for opt in ("logprobs", "return_token_ids", "return_tokens_as_token_ids"):
                     comp_body.pop(opt, None)
+                primary_group.failed = True
                 primary_group.primary_done.set()
                 primary_group = None
                 branch_mode = "independent"
@@ -691,6 +707,8 @@ def create_gateway_app(
                                 close_text=close_text,
                             )
                             primary_group.succeeded = bool(primary_group.branches)
+                        else:
+                            primary_group.failed = True
                         primary_group.primary_done.set()
 
                     try:
