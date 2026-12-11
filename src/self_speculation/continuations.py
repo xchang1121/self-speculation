@@ -48,6 +48,7 @@ class ForkContinuation:
     tool_format: str
     reasoning_format: str | None = None
     reconstructed_transition: bool = False
+    close_trailing: str = ""
 
 
 def _unclosed_envelope(
@@ -130,7 +131,8 @@ class ContinuationPlanner:
                     "reasoning was exposed as a separate field without a matching text envelope; "
                     "use an engine-native fork that preserves its structured or signed reasoning state"
                 )
-            transition = _profile_envelope(envelope, profile).exit(snapshot.reasoning)
+            resolved_envelope = _profile_envelope(envelope, profile)
+            transition = resolved_envelope.exit(snapshot.reasoning)
             return ForkContinuation(
                 observed_text=snapshot.reasoning + transition + snapshot.content if snapshot.content else snapshot.reasoning,
                 forced_suffix=tool_prefix if snapshot.content else transition + tool_prefix,
@@ -139,11 +141,13 @@ class ContinuationPlanner:
                 tool_format=tool_format,
                 reasoning_format=envelope.name,
                 reconstructed_transition=bool(snapshot.content),
+                close_trailing=resolved_envelope.trailing,
             )
 
         observed = snapshot.generated_text
         envelope = _active_envelope(base_prompt, observed, self.envelopes)
-        exit_text = _profile_envelope(envelope, profile).exit(observed) if envelope is not None else ""
+        resolved_envelope = _profile_envelope(envelope, profile) if envelope is not None else None
+        exit_text = resolved_envelope.exit(observed) if resolved_envelope is not None else ""
         return ForkContinuation(
             observed_text=observed,
             forced_suffix=exit_text + tool_prefix,
@@ -151,6 +155,7 @@ class ContinuationPlanner:
             boundary=syntax.boundary,
             tool_format=tool_format,
             reasoning_format=envelope.name if envelope is not None else None,
+            close_trailing=resolved_envelope.trailing if resolved_envelope is not None else "",
         )
 
 

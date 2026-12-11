@@ -686,6 +686,25 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e["call"]["arguments"]["path"] for e in events if e["event"] == "tool_call"], ["a.py", "b.py"])
         self.assertEqual([d.tool_calls[0].arguments["path"] for d in fb.submitted[-1].drafts], ["a.py", "b.py"])
 
+    async def test_fork_after_think_close_preserves_envelope_trailing_without_duplication(self) -> None:
+        engine = FakeEngine()
+        plane, _fb = self._plane(engine)
+        plane.fork_runner.token_decoder = lambda ids: "".join(chr(int(t)) for t in ids)
+        base = "prompt<think>\n"
+        for req_id, gen, expected_tail in (
+            ("close-bare", "plan\n</think>", '</think>\n\n<tool_call>\n{"name":"'),
+            ("close-one-nl", "plan\n</think>\n", '</think>\n\n<tool_call>\n{"name":"'),
+            ("close-full-nl", "plan\n</think>\n\n", '</think>\n\n<tool_call>\n{"name":"'),
+        ):
+            engine.requests.clear()
+            plane.register_actor_context(req_id, {"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "read"}}]}, wait_for_prefill=True)
+            plane.register_actor_token_ids(req_id, [ord(c) for c in base], prompt_text=base)
+            plane.append_actor_generated_token_ids(req_id, [ord(c) for c in gen])
+            receipt = await plane.fork({"request_id": req_id, "context": {}, "snapshot": {"attempt": 1}, "options": {"max_calls": 1}})
+            self.assertTrue(receipt.registered)
+            prompt_str = "".join(chr(t) for t in engine.requests[0].extra["prompt_token_ids"])
+            self.assertTrue(prompt_str.endswith(expected_tail), (req_id, prompt_str))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -724,7 +724,22 @@ class SnapshotForkRunner:
             actor_close_pos, actor_boundary_pos = _boundary_status(gen_ids, close_ids, boundary_ids)
             if actor_boundary_pos >= 0:
                 raise ControlRequestClosedError("self-speculation fork superseded by actor tool call")
-            suffix_text = continuation.decoder_prefix if actor_close_pos >= 0 else continuation.forced_suffix
+            if actor_close_pos >= 0:
+                missing_trailing = ""
+                if continuation.close_trailing:
+                    post_close_ids = gen_ids[actor_close_pos + len(close_ids) :]
+                    if not post_close_ids:
+                        missing_trailing = continuation.close_trailing
+                    elif len(post_close_ids) <= len(continuation.close_trailing) and self.token_decoder is not None:
+                        decoded_post = self.token_decoder(post_close_ids)
+                        if inspect.isawaitable(decoded_post):
+                            decoded_post = await decoded_post
+                        post_text = str(decoded_post or "")
+                        if continuation.close_trailing.startswith(post_text):
+                            missing_trailing = continuation.close_trailing[len(post_text) :]
+                suffix_text = missing_trailing + continuation.decoder_prefix
+            else:
+                suffix_text = continuation.forced_suffix
             suffix_ids = await self._cached_tokenize(suffix_text)
             if boundary_ids:
                 b_idx = _find_subsequence(suffix_ids, boundary_ids)
@@ -2129,7 +2144,7 @@ def install_self_speculation_routes(
                 wait_s = (
                     float(raw_wait_ms) / 1000.0
                     if isinstance(raw_wait_ms, (int, float)) and not isinstance(raw_wait_ms, bool) and raw_wait_ms > 0
-                    else max(runner.prewarm_wait_s, MAX_PREWARM_WAIT_SECONDS)
+                    else runner.prewarm_wait_s
                 )
                 base_snap = dict(payload.get("snapshot") or {}) if isinstance(payload.get("snapshot"), Mapping) else {}
                 attempt = _positive_integer(base_snap.get("attempt"), field="snapshot.attempt", fallback=1)
