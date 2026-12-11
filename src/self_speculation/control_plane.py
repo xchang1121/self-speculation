@@ -63,7 +63,7 @@ INCREMENTAL_TOKENIZE_CHARS_PER_TOKEN_ESTIMATE = 3
 MAX_PREFIX_RING_PER_KEY = 4
 FORK_BRANCH_TOP_LOGPROBS = 5
 FORK_MAX_SECONDARY_BRANCHES = 2
-CONTINUOUS_FORK_TOKEN_GROWTH_FACTOR = 2
+CONTINUOUS_FORK_ERROR_BACKOFF_FACTOR = 2
 NON_ACTIONABLE_BRANCH_MARKERS = ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>", "</tool_call>", "</function>")
 
 
@@ -2223,6 +2223,7 @@ def install_self_speculation_routes(
                 woke_on_close = False
                 checked_from = 0
                 last_len = 0
+                prev_step = 1
                 last_receipt: DraftReceipt | None = None
                 while True:
                     wake_seqs = (*boundary_seqs, *(() if woke_on_close else close_seqs))
@@ -2254,12 +2255,14 @@ def install_self_speculation_routes(
                             }) + b"\n"
                         )
                         after_len = max(cur_len, runner.actor_token_count(req_id))
-                        last_len = after_len * CONTINUOUS_FORK_TOKEN_GROWTH_FACTOR
+                        prev_step = max(1, after_len - cur_len)
+                        last_len = after_len + prev_step
                     except ControlRequestClosedError:
                         break
                     except ValueError:
                         after_len = max(cur_len, runner.actor_token_count(req_id))
-                        last_len = after_len * CONTINUOUS_FORK_TOKEN_GROWTH_FACTOR
+                        prev_step = max(prev_step * CONTINUOUS_FORK_ERROR_BACKOFF_FACTOR, after_len - cur_len, 1)
+                        last_len = after_len + prev_step
                     attempt += 1
                 queue.put_nowait(
                     json_dumps_bytes({
