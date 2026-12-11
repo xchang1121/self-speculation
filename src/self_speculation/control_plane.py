@@ -494,7 +494,7 @@ class SnapshotForkRunner:
     async def wait_for_actor_tokens(
         self,
         request_id: str,
-        min_len: int,
+        min_len: int | None,
         timeout_s: float | None = None,
         *,
         wake_on_sequences: Sequence[Sequence[int]] = (),
@@ -511,7 +511,7 @@ class SnapshotForkRunner:
                 return None
             if entry.request is not None and entry.prefill_ready:
                 cur_len = len(entry.generated_ids)
-                if cur_len > min_len:
+                if min_len is not None and cur_len > min_len:
                     return cur_len
                 if wake_on_sequences and cur_len > scan_from:
                     if any(
@@ -1936,6 +1936,18 @@ class SelfSpeculationControlPlane:
         state.pending_feedback_tasks.add(task)
         task.add_done_callback(state.pending_feedback_tasks.discard)
 
+    def has_pending_secondary(self, request_id: str) -> bool:
+        state = self._states.get(request_id)
+        return state is not None and any(not task.done() for task in state.secondary_tasks)
+
+    async def wait_for_secondary(self, request_id: str) -> None:
+        state = self._states.get(request_id)
+        if state is None:
+            return
+        tasks = [task for task in state.secondary_tasks if not task.done()]
+        if tasks:
+            await asyncio.wait(tasks)
+
     async def clear(self, request_id: str) -> DraftVerificationOutcome | None:
         request_id = request_id.strip()
         if not request_id:
@@ -2175,8 +2187,6 @@ def install_self_speculation_routes(
                         receipt = await control_plane.fork(
                             step_payload, on_tool_call=lambda call, a=attempt: _emit_call(call, a)
                         )
-                        end_len = runner.actor_token_count(req_id)
-                        last_len = max(cur_len, end_len + max(1, end_len - cur_len))
                         last_receipt = receipt
                         queue.put_nowait(
                             json_dumps_bytes({
@@ -2185,11 +2195,26 @@ def install_self_speculation_routes(
                                 "receipt": _serialize_receipt(receipt),
                             }) + b"\n"
                         )
+                        if control_plane.has_pending_secondary(req_id):
+                            post_wake_seqs = (*boundary_seqs, *(() if woke_on_close else close_seqs))
+                            sec_wait = asyncio.create_task(control_plane.wait_for_secondary(req_id))
+                            wake_wait = asyncio.create_task(
+                                runner.wait_for_actor_tokens(
+                                    req_id, None, None, wake_on_sequences=post_wake_seqs, wake_from=checked_from
+                                )
+                            )
+                            try:
+                                await asyncio.wait({sec_wait, wake_wait}, return_when=asyncio.FIRST_COMPLETED)
+                            finally:
+                                for pending_task in (sec_wait, wake_wait):
+                                    if not pending_task.done():
+                                        pending_task.cancel()
+                                await asyncio.gather(sec_wait, wake_wait, return_exceptions=True)
+                        last_len = cur_len
                     except ControlRequestClosedError:
                         break
                     except ValueError:
-                        end_len = runner.actor_token_count(req_id)
-                        last_len = max(cur_len, end_len + max(1, end_len - cur_len))
+                        last_len = max(cur_len, runner.actor_token_count(req_id))
                     attempt += 1
                 queue.put_nowait(
                     json_dumps_bytes({

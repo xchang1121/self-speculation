@@ -705,6 +705,57 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
             prompt_str = "".join(chr(t) for t in engine.requests[0].extra["prompt_token_ids"])
             self.assertTrue(prompt_str.endswith(expected_tail), (req_id, prompt_str))
 
+    async def test_continuous_fork_waits_for_secondary_then_advances_without_token_backoff(self) -> None:
+        import json
+        from httpx import ASGITransport, AsyncClient
+        attempt_seen = asyncio.Event()
+        release_attempt1 = asyncio.Event()
+        calls: list[int] = []
+
+        class TwoStepEngine(FakeEngine):
+            def stream(self, request: InferenceRequest):
+                self.requests.append(request)
+                calls.append(len(self.requests))
+                return self._stream_for(len(self.requests))
+
+            async def _stream_for(self, idx: int):
+                if idx == 1:
+                    attempt_seen.set()
+                    await release_attempt1.wait()
+                    text = 'read","arguments":{"path":"a.py"}}\n</tool_call>'
+                else:
+                    text = 'read","arguments":{"path":"b.py"}}\n</tool_call>'
+                yield StreamChunk(text=text, token_ids=tuple(ord(ch) for ch in text), finish_reason="stop", usage={"cache_read_tokens": 12})
+
+        engine = TwoStepEngine()
+        plane, _fb = self._plane(engine)
+        plane.fork_runner.token_decoder = lambda ids: "".join(chr(int(t)) for t in ids)
+        app = FastAPI()
+        install_self_speculation_routes(app, plane, prewarmed_context=True)
+        plane.register_actor_context("no-backoff-1", {"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "read"}}]}, wait_for_prefill=True)
+        plane.register_actor_token_ids("no-backoff-1", [ord(c) for c in "prompt<think>\n"], prompt_text="prompt<think>\n")
+        plane.append_actor_generated_token_ids("no-backoff-1", [ord(c) for c in "a"])
+
+        async def _driver() -> None:
+            await asyncio.wait_for(attempt_seen.wait(), timeout=1.0)
+            plane.append_actor_generated_token_ids("no-backoff-1", [ord(c) for c in "bcdef"])
+            release_attempt1.set()
+            deadline = asyncio.get_running_loop().time() + 1.0
+            while len(calls) < 2 and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.005)
+            plane.mark_actor_stream_ended("no-backoff-1")
+
+        driver = asyncio.create_task(_driver())
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(
+                "/self-speculation/fork",
+                json={"request_id": "no-backoff-1", "context": {}, "snapshot": {"attempt": 1}, "options": {"stream": True, "continuous": True, "max_calls": 1, "prewarm_wait_ms": 20}},
+            )
+            self.assertEqual(resp.status_code, 200)
+            events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
+        await driver
+        self.assertEqual([e["call"]["arguments"]["path"] for e in events if e["event"] == "tool_call"], ["a.py", "b.py"])
+
 
 if __name__ == "__main__":
     unittest.main()
