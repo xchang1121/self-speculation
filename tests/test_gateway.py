@@ -295,6 +295,7 @@ class GatewayTest(unittest.TestCase):
 
     def test_concurrent_drafters_coalesce_into_exact_logprob_branches(self) -> None:
         upstream_prompts: list[list[int]] = []
+        upstream_stops: list[Any] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
             payload = json.loads(request.content.decode("utf-8"))
@@ -309,6 +310,7 @@ class GatewayTest(unittest.TestCase):
             if request.url.path == "/v1/completions":
                 prompt_ids = list(payload["prompt"])
                 upstream_prompts.append(prompt_ids)
+                upstream_stops.append(payload.get("stop"))
                 if payload.get("logprobs"):
                     # Primary emits "read>\n<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call>"
                     # with top alternatives at 'a' -> 'b' (-0.4) and 'c' (-0.9).
@@ -352,7 +354,7 @@ class GatewayTest(unittest.TestCase):
                 drafter_reqs = [
                     {
                         "model": "Qwen/Qwen3.5-35B-A3B", "stream": True, "messages": messages, "tools": tools,
-                        "tool_choice": "required", "parallel_tool_calls": i == 0, "temperature": 0.0 if i == 0 else 0.4,
+                        "tool_choice": "required", "parallel_tool_calls": True, "temperature": 0.0 if i == 0 else 0.4,
                         "chat_template_kwargs": {"enable_thinking": False},
                     }
                     for i in range(3)
@@ -373,6 +375,7 @@ class GatewayTest(unittest.TestCase):
                 self.assertEqual(branch_modes, ["branch_0", "branch_1", "primary"])
                 base_len = len(upstream_prompts[0])
                 self.assertTrue(all(p[:base_len] == upstream_prompts[0] for p in upstream_prompts[1:]))
+                self.assertEqual(upstream_stops[1:], [["</tool_call>"], ["</tool_call>"]])
 
             # Single-branch header skips logprobs; warm-conversation turn 2 skips actor prefill barrier.
             seen_logprobs: list[bool] = []

@@ -608,6 +608,12 @@ def create_gateway_app(
                         prefix_toks = [*existing_group.primary_token_ids[:pos], alt_id]
                         comp_body["prompt"] = [*existing_group.prompt_ids, *prefix_toks]
                         comp_body["temperature"] = 0.0
+                        if (close_text := kv_plan.get("close_text") or "") and "stop" not in comp_body:
+                            comp_body["stop"] = [close_text]
+                            comp_body["include_stop_str_in_output"] = True
+                            close_ids = kv_plan.get("close_token_ids") or ()
+                            if len(close_ids) == 1 and "stop_token_ids" not in comp_body:
+                                comp_body["stop_token_ids"] = [close_ids[0]]
                         branch_seed_text = tokenizer.decode(prefix_toks, skip_special_tokens=False)
                         branch_mode = f"branch_{b_idx}"
 

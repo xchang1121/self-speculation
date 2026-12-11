@@ -460,6 +460,28 @@ class SnapshotForkRunner:
                     seqs.append(ids)
         return tuple(seqs)
 
+    async def tool_boundary_sequences(self, payload: Mapping[str, Any]) -> tuple[tuple[int, ...], ...]:
+        options = payload.get("options") if isinstance(payload.get("options"), Mapping) else {}
+        model_payload = payload.get("model") if isinstance(payload.get("model"), Mapping) else {}
+        requested_profile, _ = _requested_profile(options)
+        resolution, format_name = _resolve_protocol(
+            self.profile_registry,
+            profile=requested_profile,
+            model_name=str(model_payload.get("id") or "").strip() or None,
+            format_name=options.get("draft_format"),
+            chat_template=_chat_template(payload),
+            default_format=self.default_format,
+        )
+        boundary = (
+            resolution.profile.boundary_text
+            if resolution is not None
+            else (tool_call_syntax(format_name).open if format_name else "")
+        )
+        if not boundary:
+            return ()
+        ids = await self._cached_tokenize(boundary)
+        return (ids,) if ids else ()
+
     def has_any_token_sequence(
         self, request_id: str, sequences: Sequence[Sequence[int]], start_from: int = 0
     ) -> bool:
@@ -473,7 +495,7 @@ class SnapshotForkRunner:
         self,
         request_id: str,
         min_len: int,
-        timeout_s: float,
+        timeout_s: float | None = None,
         *,
         wake_on_sequences: Sequence[Sequence[int]] = (),
         wake_from: int = 0,
@@ -481,7 +503,7 @@ class SnapshotForkRunner:
         """Wait until the Actor has prefill_ready and either > min_len tokens or a wake sequence, or ends."""
         if self.max_cached_bases <= 0:
             return None
-        deadline = time.perf_counter() + max(0.0, timeout_s)
+        deadline = None if timeout_s is None else (time.perf_counter() + max(0.0, timeout_s))
         entry = self._actors.get(request_id) or self._touch_actor(request_id)
         scan_from = max(0, wake_from)
         while True:
@@ -498,13 +520,16 @@ class SnapshotForkRunner:
                     ):
                         return cur_len
                     scan_from = cur_len
-            remaining = deadline - time.perf_counter()
-            if remaining <= 0:
+            remaining = None if deadline is None else (deadline - time.perf_counter())
+            if remaining is not None and remaining <= 0:
                 return None
             event = entry.token_event or asyncio.Event()
             entry.token_event = event
             try:
-                await asyncio.wait_for(event.wait(), timeout=remaining)
+                if remaining is None:
+                    await event.wait()
+                else:
+                    await asyncio.wait_for(event.wait(), timeout=remaining)
             except asyncio.TimeoutError:
                 return None
             finally:
@@ -1634,10 +1659,10 @@ class SelfSpeculationControlPlane:
             if payload.get(key) is not None:
                 completion_body[key] = payload[key]
         close_text = resolution.profile.close_text or tool_call_syntax(format_name).close
+        close_ids = _cached_suffix_ids(close_text) if close_text else []
         if force_call and payload.get("parallel_tool_calls") is False and "stop" not in completion_body and close_text:
             completion_body["stop"] = [close_text]
             completion_body["include_stop_str_in_output"] = True
-            close_ids = _cached_suffix_ids(close_text)
             if len(close_ids) == 1 and "stop_token_ids" not in completion_body:
                 completion_body["stop_token_ids"] = [close_ids[0]]
         inner_prefix = (
@@ -1651,6 +1676,7 @@ class SelfSpeculationControlPlane:
             "decoder_prefix": cont.decoder_prefix if force_call else "",
             "boundary": cont.boundary,
             "close_text": close_text or "",
+            "close_token_ids": close_ids,
             "inner_prefix": inner_prefix,
             "format_name": format_name,
             "tools": tuple(tools),
@@ -2022,23 +2048,27 @@ def install_self_speculation_routes(
                 base_snap = dict(payload.get("snapshot") or {}) if isinstance(payload.get("snapshot"), Mapping) else {}
                 attempt = _positive_integer(base_snap.get("attempt"), field="snapshot.attempt", fallback=1)
                 close_seqs = await runner.reasoning_close_sequences()
+                boundary_seqs = await runner.tool_boundary_sequences(payload)
                 woke_on_close = False
-                checked_close_from = 0
+                checked_from = 0
                 last_len = 0
                 last_receipt: DraftReceipt | None = None
                 while True:
+                    wake_seqs = (*boundary_seqs, *(() if woke_on_close else close_seqs))
                     cur_len = await runner.wait_for_actor_tokens(
                         req_id,
                         last_len,
-                        wait_s,
-                        wake_on_sequences=() if woke_on_close else close_seqs,
-                        wake_from=checked_close_from,
+                        wait_s if attempt == 1 else None,
+                        wake_on_sequences=wake_seqs,
+                        wake_from=checked_from,
                     )
                     if cur_len is None:
                         break
-                    if not woke_on_close and runner.has_any_token_sequence(req_id, close_seqs, checked_close_from):
+                    if boundary_seqs and runner.has_any_token_sequence(req_id, boundary_seqs, checked_from):
+                        break
+                    if not woke_on_close and runner.has_any_token_sequence(req_id, close_seqs, checked_from):
                         woke_on_close = True
-                    checked_close_from = cur_len
+                    checked_from = cur_len
                     step_payload = {**payload, "snapshot": {**base_snap, "attempt": attempt}}
                     try:
                         receipt = await control_plane.fork(

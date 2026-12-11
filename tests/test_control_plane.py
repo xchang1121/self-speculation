@@ -527,12 +527,14 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         async def _advance_actor() -> None:
             await asyncio.sleep(0.05)
             # After attempt 1 at len=20, last_len = 20 + max(1, 0, 10) = 30. Adding 12 tokens reaches 32 > 30 -> attempt 2.
+            # Note: prewarm_wait_ms=20ms is shorter than 50ms sleep, proving attempt > 1 never spuriously times out.
             plane.append_actor_generated_token_ids("cont-1", [12] * 12)
             await asyncio.sleep(0.05)
             # After attempt 2 at len=32, last_len = 32 + 16 = 48. Emitting </think> (8 tokens -> len=40 <= 48) still wakes immediately!
             plane.append_actor_generated_token_ids("cont-1", tokenize("</think>"))
             await asyncio.sleep(0.05)
-            plane.mark_actor_stream_ended("cont-1")
+            # Emitting tool-call boundary cleanly stops the continuous loop without launching a doomed fork.
+            plane.append_actor_generated_token_ids("cont-1", tokenize("<tool_call>"))
 
         feeder = asyncio.create_task(_advance_actor())
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
@@ -544,7 +546,7 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
                     "request_id": "cont-1",
                     "context": {},
                     "snapshot": {"attempt": 1},
-                    "options": {"stream": True, "continuous": True, "prewarm_wait_ms": 2000},
+                    "options": {"stream": True, "continuous": True, "prewarm_wait_ms": 20},
                 },
             )
             self.assertEqual(resp.status_code, 200)
