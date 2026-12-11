@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from array import array
 import gzip
+import hashlib
 import json
 import time
 import uuid
@@ -580,7 +582,7 @@ def create_gateway_app(
             raw_prompt = comp_body.get("prompt")
             if config.enable_logprob_branching and requested_branches == 1:
                 branch_mode = "single"
-            elif config.enable_logprob_branching and prefix_sig is not None and isinstance(raw_prompt, list):
+            elif config.enable_logprob_branching and isinstance(raw_prompt, list) and raw_prompt:
                 now_mono = time.perf_counter()
                 expired_keys = [
                     k for k, g in drafter_branch_groups.items()
@@ -588,7 +590,8 @@ def create_gateway_app(
                 ]
                 for k in expired_keys:
                     drafter_branch_groups.pop(k, None)
-                group_key = (prefix_sig, kv_plan.get("decoder_prefix") or "")
+                prompt_digest = hashlib.sha256(array("q", raw_prompt).tobytes()).digest()
+                group_key = (kv_plan["model"], prompt_digest, kv_plan.get("decoder_prefix") or "")
                 existing_group = drafter_branch_groups.get(group_key)
                 if existing_group is None:
                     primary_group = _DrafterBranchGroup(
@@ -704,6 +707,8 @@ def create_gateway_app(
                     )
                     early_stop = False
                     early_branches = 0
+                    primary_delivered = False
+                    stream_completed = False
                     branch_selector = (
                         StreamingLogprobBranchSelector(
                             decode_single_token,
@@ -806,6 +811,7 @@ def create_gateway_app(
                                             )
                                             for frame in frames:
                                                 yield frame
+                                            primary_delivered = True
                                             await _publish_branches()
                                             if single_call and emitted_calls >= 1:
                                                 early_stop = True
@@ -849,7 +855,10 @@ def create_gateway_app(
                         if last_usage is not None:
                             yield _sse_frame(chat_id, created, plan_model, [], usage=last_usage)
                         yield b"data: [DONE]\n\n"
+                        stream_completed = True
                     finally:
+                        if primary_group is not None and not primary_delivered and not stream_completed:
+                            drafter_branch_groups.pop(group_key, None)
                         await _publish_branches()
                         release_prefill(first_at is not None)
                         await comp_resp.aclose()

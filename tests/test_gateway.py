@@ -488,6 +488,24 @@ class GatewayTest(unittest.TestCase):
             self.assertTrue(branch_started.is_set())
             self.assertTrue(any(e.get("event") == "drafter_kv_shared" and e.get("early_branches", 0) >= 1 for e in events4))
 
+            # Requests whose JSON messages differ (e.g. stripped reasoning_content / tool_call_id)
+            # but render to the same token prompt reuse the cached branch group and advance to next branches.
+            r_follow = await httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test").__aenter__()
+            try:
+                resp_next = await r_follow.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": "Qwen/Qwen3.5-35B-A3B", "stream": True,
+                        "messages": [{"role": "user", "content": "branch-test", "name": "ignored-by-template"}],
+                        "tools": tools, "tool_choice": "required", "parallel_tool_calls": True,
+                        "temperature": 0.0, "chat_template_kwargs": {"enable_thinking": False},
+                    },
+                )
+                self.assertEqual(resp_next.status_code, 200)
+            finally:
+                await r_follow.aclose()
+            self.assertEqual(sum(1 for e in events if e.get("event") == "drafter_kv_shared" and e.get("branch_mode") == "primary"), 1)
+
         asyncio.run(_run())
 
 
