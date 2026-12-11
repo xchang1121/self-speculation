@@ -448,17 +448,53 @@ class SnapshotForkRunner:
         entry = self._actors.get(request_id)
         return len(entry.generated_ids) if entry is not None else 0
 
-    async def wait_for_actor_tokens(self, request_id: str, min_len: int, timeout_s: float) -> int | None:
-        """Wait until the Actor has prefill_ready and more than min_len generated tokens, or ends."""
+    async def reasoning_close_sequences(self) -> tuple[tuple[int, ...], ...]:
+        seqs: list[tuple[int, ...]] = []
+        for env in self.continuation_planner.envelopes:
+            if env.close:
+                ids = await self._cached_tokenize(env.close)
+                if ids and ids not in seqs:
+                    seqs.append(ids)
+        return tuple(seqs)
+
+    def has_any_token_sequence(
+        self, request_id: str, sequences: Sequence[Sequence[int]], start_from: int = 0
+    ) -> bool:
+        entry = self._actors.get(request_id)
+        if entry is None or not sequences:
+            return False
+        gen = entry.generated_ids
+        return any(_find_subsequence(gen, seq, max(0, start_from - len(seq) + 1)) >= 0 for seq in sequences)
+
+    async def wait_for_actor_tokens(
+        self,
+        request_id: str,
+        min_len: int,
+        timeout_s: float,
+        *,
+        wake_on_sequences: Sequence[Sequence[int]] = (),
+        wake_from: int = 0,
+    ) -> int | None:
+        """Wait until the Actor has prefill_ready and either > min_len tokens or a wake sequence, or ends."""
         if self.max_cached_bases <= 0:
             return None
         deadline = time.perf_counter() + max(0.0, timeout_s)
         entry = self._actors.get(request_id) or self._touch_actor(request_id)
+        scan_from = max(0, wake_from)
         while True:
             if self._actors.get(request_id) is not entry or entry.stream_ended:
                 return None
-            if entry.request is not None and entry.prefill_ready and len(entry.generated_ids) > min_len:
-                return len(entry.generated_ids)
+            if entry.request is not None and entry.prefill_ready:
+                cur_len = len(entry.generated_ids)
+                if cur_len > min_len:
+                    return cur_len
+                if wake_on_sequences and cur_len > scan_from:
+                    if any(
+                        _find_subsequence(entry.generated_ids, seq, max(0, scan_from - len(seq) + 1)) >= 0
+                        for seq in wake_on_sequences
+                    ):
+                        return cur_len
+                    scan_from = cur_len
             remaining = deadline - time.perf_counter()
             if remaining <= 0:
                 return None
@@ -1713,19 +1749,31 @@ def install_self_speculation_routes(
                 )
                 base_snap = dict(payload.get("snapshot") or {}) if isinstance(payload.get("snapshot"), Mapping) else {}
                 attempt = _positive_integer(base_snap.get("attempt"), field="snapshot.attempt", fallback=1)
+                close_seqs = await runner.reasoning_close_sequences()
+                woke_on_close = False
+                checked_close_from = 0
                 last_len = 0
                 last_receipt: DraftReceipt | None = None
                 while True:
-                    cur_len = await runner.wait_for_actor_tokens(req_id, last_len, wait_s)
+                    cur_len = await runner.wait_for_actor_tokens(
+                        req_id,
+                        last_len,
+                        wait_s,
+                        wake_on_sequences=() if woke_on_close else close_seqs,
+                        wake_from=checked_close_from,
+                    )
                     if cur_len is None:
                         break
+                    if not woke_on_close and runner.has_any_token_sequence(req_id, close_seqs, checked_close_from):
+                        woke_on_close = True
+                    checked_close_from = cur_len
                     step_payload = {**payload, "snapshot": {**base_snap, "attempt": attempt}}
                     try:
                         receipt = await control_plane.fork(
                             step_payload, on_tool_call=lambda call, a=attempt: _emit_call(call, a)
                         )
                         end_len = runner.actor_token_count(req_id)
-                        last_len = max(cur_len, end_len + max(1, end_len - cur_len))
+                        last_len = max(cur_len, end_len + max(1, end_len - cur_len, cur_len >> 1))
                         last_receipt = receipt
                         queue.put_nowait(
                             json_dumps_bytes({

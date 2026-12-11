@@ -509,6 +509,7 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         outputs = [
             'read","arguments":{"path":"a.py"}}\n</tool_call>',
             'read","arguments":{"path":"a.py"}}\n</tool_call>\n<tool_call>\n{"name":"read","arguments":{"path":"b.py"}}\n</tool_call>',
+            'read","arguments":{"path":"c.py"}}\n</tool_call>',
         ]
 
         class SteppingEngine(FakeEngine):
@@ -519,13 +520,17 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         plane, _ = self._plane(SteppingEngine())
         plane.register_actor_context("cont-1", {"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "read"}}]}, wait_for_prefill=True)
         plane.register_actor_token_ids("cont-1", [1, 2, 3], prompt_text="<think>\n")
-        plane.append_actor_generated_token_ids("cont-1", [10, 11])
+        plane.append_actor_generated_token_ids("cont-1", [10] * 20)
         app = FastAPI()
         install_self_speculation_routes(app, plane, prewarmed_context=True)
 
         async def _advance_actor() -> None:
             await asyncio.sleep(0.05)
-            plane.append_actor_generated_token_ids("cont-1", [12, 13])
+            # After attempt 1 at len=20, last_len = 20 + max(1, 0, 10) = 30. Adding 12 tokens reaches 32 > 30 -> attempt 2.
+            plane.append_actor_generated_token_ids("cont-1", [12] * 12)
+            await asyncio.sleep(0.05)
+            # After attempt 2 at len=32, last_len = 32 + 16 = 48. Emitting </think> (8 tokens -> len=40 <= 48) still wakes immediately!
+            plane.append_actor_generated_token_ids("cont-1", tokenize("</think>"))
             await asyncio.sleep(0.05)
             plane.mark_actor_stream_ended("cont-1")
 
@@ -546,8 +551,8 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
             events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
         await feeder
         calls = [e["call"]["arguments"]["path"] for e in events if e["event"] == "tool_call"]
-        self.assertEqual(calls, ["a.py", "b.py"])
-        self.assertEqual([e["attempt"] for e in events if e["event"] == "attempt_done"], [1, 2])
+        self.assertEqual(calls, ["a.py", "b.py", "c.py"])
+        self.assertEqual([e["attempt"] for e in events if e["event"] == "attempt_done"], [1, 2, 3])
         self.assertEqual(events[-1]["event"], "done")
 
 
