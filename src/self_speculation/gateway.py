@@ -36,6 +36,8 @@ from .control_plane import (
     _coerce_tool_call_arguments,
     _trailing_exited_tool_calls,
     install_self_speculation_routes,
+    parse_logprob_token_id,
+    select_logprob_branch_points,
 )
 from .drafts import DraftFeedback
 from .engines import ForkCachePolicy, InferenceEngine, VLLMEngine
@@ -58,6 +60,10 @@ DEFAULT_MAX_KEEPALIVE_CONNECTIONS = 32
 DEFAULT_FORK_TIMEOUT_S = 60.0
 DEFAULT_FEEDBACK_TIMEOUT_S = 10.0
 DEFAULT_MAX_PROMPT_LENGTH_CACHE = 256
+DRAFTER_BRANCH_TOP_LOGPROBS = 5
+DRAFTER_MAX_BRANCHES = 8
+DRAFTER_BRANCH_CACHE_TTL_S = 15.0
+DRAFTER_MAX_BRANCH_GROUPS = 32
 HEALTH_PATH = "/health"
 SELF_SPECULATION_PREFIX = "/self-speculation"
 OPENAI_API_PREFIX = "/v1"
@@ -98,8 +104,22 @@ class GatewayConfig:
     control_prefix: str = SELF_SPECULATION_PREFIX
     max_prompt_length_cache: int = DEFAULT_MAX_PROMPT_LENGTH_CACHE
     enable_kv_shared_drafter: bool = True
+    enable_logprob_branching: bool = True
     enable_return_token_ids: bool = True
     enable_gzip_requests: bool = True
+
+
+@dataclass(slots=True)
+class _DrafterBranchGroup:
+    """Coalesced exact-logprob tree branching state for concurrent identical-prefix drafters."""
+
+    created_at: float
+    prompt_ids: list[int]
+    primary_done: asyncio.Event
+    primary_token_ids: list[int]
+    branches: list[tuple[int, int, str]]
+    next_branch: int = 0
+    succeeded: bool = False
 
 
 def make_jsonl_event_sink(path: Path) -> EventSink:
@@ -319,8 +339,10 @@ def create_gateway_app(
         )
 
     encode_draft = build_special_tag_encoder(tokenizer)
+    decode_single_token = lambda tid: tokenizer.decode([int(tid)], skip_special_tokens=False)
     actor_template_kwargs: dict[str, dict[str, Any]] = {}
     base_str_len_cache: dict[str, tuple[str, int]] = {}
+    drafter_branch_groups: dict[tuple[tuple[str, bytes], str], _DrafterBranchGroup] = {}
 
     def render_prompt_str(req: Any) -> str:
         kw = dict(actor_template_kwargs.get(req.request_id, {}))
@@ -531,16 +553,84 @@ def create_gateway_app(
                 release_prefill(False)
 
         if kv_plan is not None and control_plane.fork_runner is not None:
+            comp_body = dict(kv_plan["completion_body"])
+            branch_mode = "independent"
+            primary_group: _DrafterBranchGroup | None = None
+            branch_seed_text = ""
+            raw_prompt = comp_body.get("prompt")
+            if config.enable_logprob_branching and prefix_sig is not None and isinstance(raw_prompt, list):
+                now_mono = time.perf_counter()
+                expired_keys = [
+                    k for k, g in drafter_branch_groups.items()
+                    if (now_mono - g.created_at) > DRAFTER_BRANCH_CACHE_TTL_S and g.primary_done.is_set()
+                ]
+                for k in expired_keys:
+                    drafter_branch_groups.pop(k, None)
+                group_key = (prefix_sig, kv_plan.get("decoder_prefix") or "")
+                existing_group = drafter_branch_groups.get(group_key)
+                if existing_group is None:
+                    primary_group = _DrafterBranchGroup(
+                        created_at=now_mono,
+                        prompt_ids=list(raw_prompt),
+                        primary_done=asyncio.Event(),
+                        primary_token_ids=[],
+                        branches=[],
+                    )
+                    drafter_branch_groups[group_key] = primary_group
+                    while len(drafter_branch_groups) > DRAFTER_MAX_BRANCH_GROUPS:
+                        drafter_branch_groups.pop(next(iter(drafter_branch_groups)))
+                    comp_body["temperature"] = 0.0
+                    comp_body["logprobs"] = DRAFTER_BRANCH_TOP_LOGPROBS
+                    comp_body["return_token_ids"] = True
+                    comp_body["return_tokens_as_token_ids"] = True
+                    branch_mode = "primary"
+                else:
+                    # Release any prefill gate before waiting so siblings can never deadlock on primary.
+                    release_prefill(False)
+                    release_prefill = lambda _warmed=False: None
+                    try:
+                        await asyncio.wait_for(existing_group.primary_done.wait(), timeout=config.prewarm_wait_s)
+                    except asyncio.TimeoutError:
+                        pass
+                    if existing_group.succeeded and existing_group.next_branch < len(existing_group.branches):
+                        b_idx = existing_group.next_branch
+                        existing_group.next_branch += 1
+                        pos, alt_id, _alt_text = existing_group.branches[b_idx]
+                        prefix_toks = [*existing_group.primary_token_ids[:pos], alt_id]
+                        comp_body["prompt"] = [*existing_group.prompt_ids, *prefix_toks]
+                        comp_body["temperature"] = 0.0
+                        branch_seed_text = tokenizer.decode(prefix_toks, skip_special_tokens=False)
+                        branch_mode = f"branch_{b_idx}"
+
             comp_req = client.build_request(
                 "POST", OPENAI_API_PREFIX + "/completions",
                 headers={**headers, "content-type": "application/json"},
-                content=json_dumps_bytes(kv_plan["completion_body"]),
+                content=json_dumps_bytes(comp_body),
             )
             try:
                 comp_resp = await client.send(comp_req, stream=True)
             except Exception:
+                if primary_group is not None:
+                    primary_group.primary_done.set()
                 release_prefill(False)
                 raise
+            if comp_resp.status_code != 200 and primary_group is not None:
+                await comp_resp.aclose()
+                for opt in ("logprobs", "return_token_ids", "return_tokens_as_token_ids"):
+                    comp_body.pop(opt, None)
+                primary_group.primary_done.set()
+                primary_group = None
+                branch_mode = "independent"
+                comp_req = client.build_request(
+                    "POST", OPENAI_API_PREFIX + "/completions",
+                    headers={**headers, "content-type": "application/json"},
+                    content=json_dumps_bytes(comp_body),
+                )
+                try:
+                    comp_resp = await client.send(comp_req, stream=True)
+                except Exception:
+                    release_prefill(False)
+                    raise
             if comp_resp.status_code == 200:
                 comp_headers = {k: v for k, v in comp_resp.headers.items() if k.lower() not in HOP_BY_HOP_RESPONSE_HEADERS}
                 parser_registry = control_plane.fork_runner.parser_registry
@@ -561,66 +651,117 @@ def create_gateway_app(
                         kv_plan.get("inner_prefix") or "",
                     )
                     early_stop = False
+                    primary_steps: list[tuple[int, str, float, dict[int, float]]] = []
+
+                    def _publish_branches() -> None:
+                        if primary_group is None or primary_group.primary_done.is_set():
+                            return
+                        if primary_steps:
+                            branch_steps = primary_steps
+                            if close_text:
+                                tail_text = ""
+                                for idx in range(len(branch_steps) - 1, -1, -1):
+                                    tail_text = branch_steps[idx][1] + tail_text
+                                    if close_text in tail_text:
+                                        branch_steps = branch_steps[:idx]
+                                        break
+                            primary_group.branches = select_logprob_branch_points(
+                                branch_steps or primary_steps, decode_single_token, limit=DRAFTER_MAX_BRANCHES
+                            )
+                            primary_group.succeeded = bool(primary_group.branches)
+                        primary_group.primary_done.set()
+
                     try:
-                        async for chunk in comp_resp.aiter_raw():
-                            if first_at is None:
-                                first_at = time.perf_counter()
-                                release_prefill(True)
-                            buf += chunk
-                            while (nl := buf.find(b"\n")) >= 0:
-                                line, buf = buf[:nl].strip(), buf[nl + 1 :]
-                                if not line.startswith(b"data:"):
-                                    continue
-                                payload_bytes = line[5:].strip()
-                                if not payload_bytes or payload_bytes == b"[DONE]":
-                                    continue
-                                try:
-                                    obj = json_loads(payload_bytes)
-                                except Exception:
-                                    continue
-                                if not isinstance(obj, dict):
-                                    continue
-                                if obj.get("usage"):
-                                    last_usage = obj["usage"]
-                                choices = obj.get("choices") or ()
-                                if choices and isinstance(choices[0], dict) and (txt := choices[0].get("text") or ""):
-                                    raw_text_parts.append(txt)
-                                    if newly := decoder.feed(StreamChunk(text=txt)):
-                                        frames, emitted_calls, sent_role = _emit_tool_call_sse_frames(
-                                            newly, tools=kv_plan["tools"], format_name=kv_plan["format_name"],
-                                            chat_id=chat_id, created=created, model_name=plan_model,
-                                            start_index=emitted_calls, sent_role=sent_role,
-                                        )
-                                        for frame in frames:
-                                            yield frame
-                                        if single_call and emitted_calls >= 1:
-                                            early_stop = True
-                                            break
-                                        last_raw = newly[-1].raw or ""
-                                        dec_buf = getattr(decoder, "buffer", "")
-                                        end_pos = dec_buf.rfind(last_raw) if (last_raw and dec_buf) else -1
-                                        trailing_after_call = dec_buf[end_pos + len(last_raw) :] if end_pos >= 0 else ""
-                                        forced_unmatched_tail = ""
-                                    elif emitted_calls > 0:
-                                        trailing_after_call += txt
-                                        if _trailing_exited_tool_calls(trailing_after_call, boundary, close_text, inner_prefix):
-                                            early_stop = True
-                                            break
-                                    elif forced_prefix and close_text:
-                                        if forced_unmatched_tail:
-                                            forced_unmatched_tail += txt
-                                        else:
+                        if branch_seed_text:
+                            raw_text_parts.append(branch_seed_text)
+                            if seeded := decoder.feed(StreamChunk(text=branch_seed_text)):
+                                frames, emitted_calls, sent_role = _emit_tool_call_sse_frames(
+                                    seeded, tools=kv_plan["tools"], format_name=kv_plan["format_name"],
+                                    chat_id=chat_id, created=created, model_name=plan_model,
+                                    start_index=emitted_calls, sent_role=sent_role,
+                                )
+                                for frame in frames:
+                                    yield frame
+                                if single_call and emitted_calls >= 1:
+                                    early_stop = True
+                        if not early_stop:
+                            async for chunk in comp_resp.aiter_raw():
+                                if first_at is None:
+                                    first_at = time.perf_counter()
+                                    release_prefill(True)
+                                buf += chunk
+                                while (nl := buf.find(b"\n")) >= 0:
+                                    line, buf = buf[:nl].strip(), buf[nl + 1 :]
+                                    if not line.startswith(b"data:"):
+                                        continue
+                                    payload_bytes = line[5:].strip()
+                                    if not payload_bytes or payload_bytes == b"[DONE]":
+                                        continue
+                                    try:
+                                        obj = json_loads(payload_bytes)
+                                    except Exception:
+                                        continue
+                                    if not isinstance(obj, dict):
+                                        continue
+                                    if obj.get("usage"):
+                                        last_usage = obj["usage"]
+                                    choices = obj.get("choices") or ()
+                                    choice0 = choices[0] if choices and isinstance(choices[0], dict) else None
+                                    if choice0 is not None and primary_group is not None and not primary_group.primary_done.is_set():
+                                        tids = choice0.get("token_ids") or ()
+                                        lp_obj = choice0.get("logprobs")
+                                        if tids and isinstance(lp_obj, Mapping):
+                                            tok_lps = lp_obj.get("token_logprobs") or ()
+                                            top_lps = lp_obj.get("top_logprobs") or ()
+                                            for j, raw_tid in enumerate(tids):
+                                                tid = int(raw_tid)
+                                                primary_group.primary_token_ids.append(tid)
+                                                chosen_lp = float(tok_lps[j]) if j < len(tok_lps) and tok_lps[j] is not None else 0.0
+                                                alts_raw = top_lps[j] if j < len(top_lps) and isinstance(top_lps[j], Mapping) else {}
+                                                alt_map: dict[int, float] = {}
+                                                for k_str, v_lp in alts_raw.items():
+                                                    if v_lp is not None and (aid := parse_logprob_token_id(str(k_str), encode_draft)) is not None:
+                                                        alt_map[aid] = float(v_lp)
+                                                primary_steps.append((tid, decode_single_token(tid), chosen_lp, alt_map))
+                                    if choice0 is not None and (txt := choice0.get("text") or ""):
+                                        raw_text_parts.append(txt)
+                                        if newly := decoder.feed(StreamChunk(text=txt)):
+                                            frames, emitted_calls, sent_role = _emit_tool_call_sse_frames(
+                                                newly, tools=kv_plan["tools"], format_name=kv_plan["format_name"],
+                                                chat_id=chat_id, created=created, model_name=plan_model,
+                                                start_index=emitted_calls, sent_role=sent_role,
+                                            )
+                                            for frame in frames:
+                                                yield frame
+                                            _publish_branches()
+                                            if single_call and emitted_calls >= 1:
+                                                early_stop = True
+                                                break
+                                            last_raw = newly[-1].raw or ""
                                             dec_buf = getattr(decoder, "buffer", "")
-                                            close_pos = dec_buf.rfind(close_text) if dec_buf else -1
-                                            if close_pos >= 0:
-                                                forced_unmatched_tail = dec_buf[close_pos:]
-                                        if forced_unmatched_tail and _trailing_exited_tool_calls(
-                                            forced_unmatched_tail, boundary, close_text, inner_prefix
-                                        ):
-                                            early_stop = True
-                                            break
-                            if early_stop:
-                                break
+                                            end_pos = dec_buf.rfind(last_raw) if (last_raw and dec_buf) else -1
+                                            trailing_after_call = dec_buf[end_pos + len(last_raw) :] if end_pos >= 0 else ""
+                                            forced_unmatched_tail = ""
+                                        elif emitted_calls > 0:
+                                            trailing_after_call += txt
+                                            if _trailing_exited_tool_calls(trailing_after_call, boundary, close_text, inner_prefix):
+                                                early_stop = True
+                                                break
+                                        elif forced_prefix and close_text:
+                                            if forced_unmatched_tail:
+                                                forced_unmatched_tail += txt
+                                            else:
+                                                dec_buf = getattr(decoder, "buffer", "")
+                                                close_pos = dec_buf.rfind(close_text) if dec_buf else -1
+                                                if close_pos >= 0:
+                                                    forced_unmatched_tail = dec_buf[close_pos:]
+                                            if forced_unmatched_tail and _trailing_exited_tool_calls(
+                                                forced_unmatched_tail, boundary, close_text, inner_prefix
+                                            ):
+                                                early_stop = True
+                                                break
+                                if early_stop:
+                                    break
                         if not early_stop and (tail := decoder.finish()):
                             frames, emitted_calls, sent_role = _emit_tool_call_sse_frames(
                                 tail, tools=kv_plan["tools"], format_name=kv_plan["format_name"],
@@ -636,11 +777,13 @@ def create_gateway_app(
                             yield _sse_frame(chat_id, created, plan_model, [], usage=last_usage)
                         yield b"data: [DONE]\n\n"
                     finally:
+                        _publish_branches()
                         release_prefill(first_at is not None)
                         await comp_resp.aclose()
                         now = time.perf_counter()
                         emit({
                             "event": "drafter_kv_shared", "cache_mode": kv_plan["cache_mode"],
+                            "branch_mode": branch_mode,
                             "ttft_ms": round((first_at - t_start) * 1000, 2) if first_at else None,
                             "total_ms": round((now - t_start) * 1000, 2), "calls": emitted_calls,
                             "early_stop": early_stop,
@@ -648,6 +791,8 @@ def create_gateway_app(
                         })
 
                 return StreamingResponse(kv_chat_stream(), status_code=200, headers=comp_headers, media_type="text/event-stream")
+            if primary_group is not None:
+                primary_group.primary_done.set()
             release_prefill(False)
             await comp_resp.aclose()
 

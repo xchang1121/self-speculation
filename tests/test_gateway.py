@@ -293,6 +293,89 @@ class GatewayTest(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_concurrent_drafters_coalesce_into_exact_logprob_branches(self) -> None:
+        upstream_prompts: list[list[int]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content.decode("utf-8"))
+            if request.url.path == "/v1/chat/completions":
+                prompt_text = "[thinking=True|tools=1]user:branch-test<think>\n"
+                prompt_ids = [ord(c) for c in prompt_text]
+                sse = (
+                    f'data: {json.dumps({"id": "c-br", "prompt_token_ids": prompt_ids, "prompt_text": prompt_text, "choices": [{"index": 0, "delta": {"content": "ok"}, "token_ids": [111, 107]}]})}\n\n'
+                    "data: [DONE]\n\n"
+                )
+                return httpx.Response(200, stream=_AsyncSSEStream(sse.encode("utf-8")), headers={"content-type": "text/event-stream"})
+            if request.url.path == "/v1/completions":
+                prompt_ids = list(payload["prompt"])
+                upstream_prompts.append(prompt_ids)
+                if payload.get("logprobs"):
+                    # Primary emits "read>\n<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call>"
+                    # with top alternatives at 'a' -> 'b' (-0.4) and 'c' (-0.9).
+                    text = "read>\n<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call>"
+                    tids = [ord(ch) for ch in text]
+                    a_idx = text.index("a.py")
+                    tok_lps = [-0.01] * len(tids)
+                    top_lps: list[dict[str, float]] = [{f"token_id:{t}": -0.01} for t in tids]
+                    top_lps[a_idx] = {
+                        f"token_id:{ord('a')}": -0.2,
+                        f"token_id:{ord('b')}": -0.4,
+                        f"token_id:{ord('c')}": -0.9,
+                    }
+                    # Also put a high-prob alternative at closing tag to confirm closing boundary is excluded.
+                    top_lps[-1] = {f"token_id:{tids[-1]}": -0.05, f"token_id:{ord('x')}": -0.1}
+                    chunk = {
+                        "choices": [{
+                            "text": text,
+                            "token_ids": tids,
+                            "logprobs": {"token_logprobs": tok_lps, "top_logprobs": top_lps},
+                        }]
+                    }
+                    sse = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n"
+                    return httpx.Response(200, stream=_AsyncSSEStream(sse.encode("utf-8")), headers={"content-type": "text/event-stream"})
+                # Branched continuation completes ".py\n</parameter>\n</function>\n</tool_call>"
+                tail = ".py\n</parameter>\n</function>\n</tool_call>"
+                sse = f'data: {json.dumps({"choices": [{"text": tail}]})}\n\ndata: [DONE]\n\n'
+                return httpx.Response(200, stream=_AsyncSSEStream(sse.encode("utf-8")), headers={"content-type": "text/event-stream"})
+            return httpx.Response(404)
+
+        async def _run() -> None:
+            app, _cp, events = self._make_gateway(handler)
+            tools = [{"type": "function", "function": {"name": "read", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}]
+            messages = [{"role": "user", "content": "branch-test"}]
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                actor_resp = await client.post("/v1/chat/completions", json={
+                    "model": "Qwen/Qwen3.5-35B-A3B", "request_id": "req-br", "stream": True,
+                    "messages": messages, "tools": tools, "chat_template_kwargs": {"enable_thinking": True},
+                })
+                self.assertEqual(actor_resp.status_code, 200)
+                drafter_reqs = [
+                    {
+                        "model": "Qwen/Qwen3.5-35B-A3B", "stream": True, "messages": messages, "tools": tools,
+                        "tool_choice": "required", "parallel_tool_calls": i == 0, "temperature": 0.0 if i == 0 else 0.4,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    }
+                    for i in range(3)
+                ]
+                resps = await asyncio.gather(*(client.post("/v1/chat/completions", json=b) for b in drafter_reqs))
+                paths: list[str] = []
+                for resp in resps:
+                    self.assertEqual(resp.status_code, 200)
+                    for line in resp.text.splitlines():
+                        if not line.startswith("data:") or line[5:].strip() == "[DONE]":
+                            continue
+                        obj = json.loads(line[5:].strip())
+                        tcs = (obj.get("choices") or [{}])[0].get("delta", {}).get("tool_calls") or []
+                        for tc in tcs:
+                            paths.append(json.loads(tc["function"]["arguments"])["path"])
+                self.assertEqual(sorted(paths), ["a.py", "b.py", "c.py"])
+                branch_modes = sorted(e["branch_mode"] for e in events if e.get("event") == "drafter_kv_shared")
+                self.assertEqual(branch_modes, ["branch_0", "branch_1", "primary"])
+                base_len = len(upstream_prompts[0])
+                self.assertTrue(all(p[:base_len] == upstream_prompts[0] for p in upstream_prompts[1:]))
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

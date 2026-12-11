@@ -2007,10 +2007,51 @@ def _draft_observation(draft: DraftRequest) -> dict[str, Any]:
     return obs
 
 
+def parse_logprob_token_id(key: str, encode_tokens: Any = None) -> int | None:
+    """Resolve an OpenAI/vLLM logprob map key (``token_id:<int>`` or token string) to a single token ID."""
+    if key.startswith("token_id:"):
+        try:
+            return int(key[9:])
+        except ValueError:
+            return None
+    if encode_tokens is not None:
+        ids = encode_tokens(key)
+        if len(ids) == 1:
+            return int(ids[0])
+    return None
+
+
+def select_logprob_branch_points(
+    steps: Sequence[tuple[int, str, float, Mapping[int, float]]],
+    decode_token: Any,
+    *,
+    limit: int,
+) -> list[tuple[int, int, str]]:
+    """Rank distinct single-token branch points by exact joint prefix log-probability."""
+    if limit <= 0 or not steps:
+        return []
+    cum_lp = 0.0
+    scored: list[tuple[float, int, int, str]] = []
+    for pos, (chosen_id, chosen_text, chosen_lp, top_alts) in enumerate(steps):
+        chosen_norm = chosen_text.strip()
+        for alt_id, alt_lp in top_alts.items():
+            if alt_id == chosen_id:
+                continue
+            alt_text = str(decode_token(alt_id) or "")
+            if not alt_text or alt_text.strip() == chosen_norm:
+                continue
+            scored.append((cum_lp + float(alt_lp), pos, alt_id, alt_text))
+        cum_lp += float(chosen_lp)
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return [(pos, alt_id, alt_text) for _, pos, alt_id, alt_text in scored[:limit]]
+
+
 __all__ = [
     "CandidateBundleBuilder",
     "ControlRequestClosedError",
     "SelfSpeculationControlPlane",
     "SnapshotForkRunner",
     "install_self_speculation_routes",
+    "parse_logprob_token_id",
+    "select_logprob_branch_points",
 ]
