@@ -864,6 +864,9 @@ class SnapshotForkRunner:
             if collect_logprobs
             else None
         )
+        decoder_is_async = inspect.iscoroutinefunction(self.token_decoder) or inspect.iscoroutinefunction(
+            getattr(self.token_decoder, "__call__", None)
+        )
 
         async def _run_one_secondary_branch(
             branch_idx: int,
@@ -984,7 +987,13 @@ class SnapshotForkRunner:
             async for chunk in iterator:
                 if track_tc_prefix and chunk.token_ids:
                     fork_tc_ids.extend(chunk.token_ids)
-                if branch_selector is not None and not decoded and chunk.token_ids and chunk.logprobs:
+                if (
+                    branch_selector is not None
+                    and not branch_selector.saturated
+                    and not decoded
+                    and chunk.token_ids
+                    and chunk.logprobs
+                ):
                     for j, raw_tid in enumerate(chunk.token_ids):
                         tid = int(raw_tid)
                         primary_token_ids.append(tid)
@@ -1000,15 +1009,20 @@ class SnapshotForkRunner:
                                     enc = await self._cached_tokenize(str(k_str))
                                     if len(enc) == 1:
                                         aid = int(enc[0])
-                                if aid is not None:
+                                if aid is not None and aid != tid:
                                     alt_map[aid] = float(v_lp)
-                                    if aid not in token_text_cache:
+                                    if decoder_is_async and aid not in token_text_cache:
                                         _cache_token_text(aid, await _decode_ids((aid,)))
-                        tok_txt = token_text_cache.get(tid)
-                        if tok_txt is None:
-                            tok_txt = _cache_token_text(tid, await _decode_ids((tid,)))
+                        if decoder_is_async:
+                            tok_txt = token_text_cache.get(tid)
+                            if tok_txt is None:
+                                tok_txt = _cache_token_text(tid, await _decode_ids((tid,)))
+                        else:
+                            tok_txt = _decode_single_sync(tid)
                         if certified := branch_selector.feed(tid, tok_txt, chosen_lp, alt_map):
                             _launch_secondary_branches(certified)
+                            if branch_selector.saturated:
+                                break
                 if used_exact_token_ids:
                     live_entry = self._actors.get(request_id)
                     if live_entry is None:
@@ -2600,6 +2614,10 @@ class StreamingLogprobBranchSelector:
                 break
         return hold
 
+    @property
+    def saturated(self) -> bool:
+        return self._finished or self._emitted_count >= self._limit
+
     def feed(
         self,
         chosen_id: int,
@@ -2609,7 +2627,7 @@ class StreamingLogprobBranchSelector:
         *,
         certify: bool = True,
     ) -> list[tuple[int, int, str]]:
-        if self._finished:
+        if self.saturated:
             return []
         pos = len(self._step_texts)
         self._step_texts.append(chosen_text)

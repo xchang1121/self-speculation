@@ -983,11 +983,22 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
             actual.extend(selector.finish())
             self.assertEqual(actual, expected)
 
-        # High-entropy split certifies immediately before later tokens arrive.
-        early_sel = StreamingLogprobBranchSelector(vocab.get, limit=2, close_text="</tool_call>")
+        # High-entropy split certifies immediately and stops decoding once saturated.
+        decode_calls = 0
+
+        def counting_decode(tid: int) -> str:
+            nonlocal decode_calls
+            decode_calls += 1
+            return vocab.get(tid, "")
+
+        early_sel = StreamingLogprobBranchSelector(counting_decode, limit=1, close_text="</tool_call>")
         self.assertEqual(early_sel.feed(1, "t1", math.log(0.99), {1: math.log(0.99), 2: math.log(0.01)}), [])
         certified = early_sel.feed(3, "t3", math.log(0.55), {3: math.log(0.55), 4: math.log(0.40)})
         self.assertEqual(certified, [(1, 4, "t4")])
+        self.assertTrue(early_sel.saturated)
+        before_saturated_feed = decode_calls
+        self.assertEqual(early_sel.feed(5, "t5", math.log(0.51), {5: math.log(0.51), 6: math.log(0.49)}), [])
+        self.assertEqual(decode_calls, before_saturated_feed)
 
 
 if __name__ == "__main__":

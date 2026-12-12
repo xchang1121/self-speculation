@@ -786,7 +786,13 @@ def create_gateway_app(
                                         last_usage = obj["usage"]
                                     choices = obj.get("choices") or ()
                                     choice0 = choices[0] if choices and isinstance(choices[0], dict) else None
-                                    if choice0 is not None and primary_group is not None and not primary_group.primary_done and branch_selector is not None:
+                                    if (
+                                        choice0 is not None
+                                        and primary_group is not None
+                                        and not primary_group.primary_done
+                                        and branch_selector is not None
+                                        and not branch_selector.saturated
+                                    ):
                                         tids = choice0.get("token_ids") or ()
                                         lp_obj = choice0.get("logprobs")
                                         if tids and isinstance(lp_obj, Mapping):
@@ -800,10 +806,16 @@ def create_gateway_app(
                                                 alts_raw = top_lps[j] if j < len(top_lps) and isinstance(top_lps[j], Mapping) else {}
                                                 alt_map: dict[int, float] = {}
                                                 for k_str, v_lp in alts_raw.items():
-                                                    if v_lp is not None and (aid := parse_logprob_token_id(str(k_str), encode_draft)) is not None:
+                                                    if (
+                                                        v_lp is not None
+                                                        and (aid := parse_logprob_token_id(str(k_str), encode_draft)) is not None
+                                                        and aid != tid
+                                                    ):
                                                         alt_map[aid] = float(v_lp)
                                                 if cert := branch_selector.feed(tid, decode_single_token(tid), chosen_lp, alt_map):
                                                     newly_certified.extend(cert)
+                                                    if branch_selector.saturated:
+                                                        break
                                             if newly_certified:
                                                 await _emit_certified(newly_certified)
                                     if choice0 is not None and (txt := choice0.get("text") or ""):
