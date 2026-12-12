@@ -589,15 +589,22 @@ def create_gateway_app(
             primary_group: _DrafterBranchGroup | None = None
             branch_seed_text = ""
             raw_prompt = comp_body.get("prompt")
+
+            def _apply_close_stop() -> None:
+                if (close_text := kv_plan.get("close_text") or "") and "stop" not in comp_body:
+                    comp_body["stop"] = [close_text]
+                    comp_body["include_stop_str_in_output"] = True
+                    close_ids = kv_plan.get("close_token_ids") or ()
+                    if len(close_ids) == 1 and "stop_token_ids" not in comp_body:
+                        comp_body["stop_token_ids"] = [close_ids[0]]
+
             if config.enable_logprob_branching and requested_branches == 1:
                 branch_mode = "single"
+                if parsed_body.get("parallel_tool_calls") is False:
+                    _apply_close_stop()
             elif config.enable_logprob_branching and isinstance(raw_prompt, list) and raw_prompt:
                 now_mono = time.perf_counter()
-                expired_keys = [
-                    k for k, g in drafter_branch_groups.items()
-                    if (now_mono - g.created_at) > DRAFTER_BRANCH_CACHE_TTL_S and g.primary_done
-                ]
-                for k in expired_keys:
+                for k in [k for k, g in drafter_branch_groups.items() if (now_mono - g.created_at) > DRAFTER_BRANCH_CACHE_TTL_S and g.primary_done]:
                     drafter_branch_groups.pop(k, None)
                 prompt_digest = hashlib.sha256(array("q", raw_prompt).tobytes()).digest()
                 group_key = (kv_plan["model"], prompt_digest, kv_plan.get("decoder_prefix") or "")
@@ -638,12 +645,7 @@ def create_gateway_app(
                         prefix_toks, _alt_text = existing_group.branches[b_idx]
                         comp_body["prompt"] = [*existing_group.prompt_ids, *prefix_toks]
                         comp_body["temperature"] = 0.0
-                        if (close_text := kv_plan.get("close_text") or "") and "stop" not in comp_body:
-                            comp_body["stop"] = [close_text]
-                            comp_body["include_stop_str_in_output"] = True
-                            close_ids = kv_plan.get("close_token_ids") or ()
-                            if len(close_ids) == 1 and "stop_token_ids" not in comp_body:
-                                comp_body["stop_token_ids"] = [close_ids[0]]
+                        _apply_close_stop()
                         branch_seed_text = tokenizer.decode(list(prefix_toks), skip_special_tokens=False)
                         branch_mode = f"branch_{b_idx}"
                     elif (
@@ -717,12 +719,9 @@ def create_gateway_app(
                     early_branches = 0
                     primary_delivered = False
                     stream_completed = False
+                    branch_limit = min(DRAFTER_MAX_BRANCHES, requested_branches - 1) if requested_branches > 1 else DRAFTER_MAX_BRANCHES
                     branch_selector = (
-                        StreamingLogprobBranchSelector(
-                            decode_single_token,
-                            limit=DRAFTER_MAX_BRANCHES,
-                            close_text=close_text,
-                        )
+                        StreamingLogprobBranchSelector(decode_single_token, limit=branch_limit, close_text=close_text)
                         if primary_group is not None
                         else None
                     )
