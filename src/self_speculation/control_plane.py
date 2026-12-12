@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from .continuations import ContinuationPlanner, _active_envelope
+from .continuations import ContinuationPlanner, _active_envelope, _profile_envelope
 from .decoding import ParserRegistry, default_parser_registry
 from .drafts import (
     DraftBoundary,
@@ -866,11 +866,11 @@ class SnapshotForkRunner:
                         (e for e in self.continuation_planner.envelopes if self._token_seq_cache.get(e.close) == bstate.active_close),
                         None,
                     )
-                    suffix_text = (
-                        f"{matched_env.close}{matched_env.close_trailing}{continuation.decoder_prefix}"
-                        if matched_env is not None
-                        else continuation.forced_suffix
-                    )
+                    if matched_env is not None:
+                        profiled_env = _profile_envelope(matched_env, resolution.profile if resolution is not None else None)
+                        suffix_text = f"{profiled_env.exit('')}{continuation.decoder_prefix}"
+                    else:
+                        suffix_text = continuation.forced_suffix
             elif bstate is not None and bstate.last_close_end >= 0:
                 missing_trailing = ""
                 close_trailing = continuation.close_trailing
@@ -879,7 +879,9 @@ class SnapshotForkRunner:
                         (e for e in self.continuation_planner.envelopes if self._token_seq_cache.get(e.close) == bstate.last_close_seq),
                         None,
                     )
-                    close_trailing = matched_env.close_trailing if matched_env is not None else ""
+                    if matched_env is not None:
+                        profiled_env = _profile_envelope(matched_env, resolution.profile if resolution is not None else None)
+                        close_trailing = profiled_env.trailing
                 if close_trailing:
                     post_close_ids = gen_ids[bstate.last_close_end :]
                     if not post_close_ids:
@@ -2689,7 +2691,7 @@ def install_self_speculation_routes(
                         wait_min_len = last_len
                     else:
                         wake_seqs = (*boundary_seqs, *open_seqs)
-                        wait_min_len = last_len
+                        wait_min_len = None if converged else last_len
                     cur_len = await runner.wait_for_actor_tokens(
                         req_id,
                         wait_min_len,
