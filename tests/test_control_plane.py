@@ -121,6 +121,18 @@ class CandidateBundleBuilderTest(unittest.IsolatedAsyncioTestCase):
 
 
 class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
+    def _register_actor(
+        self, plane: SelfSpeculationControlPlane, req_id: str, base: str = "prompt<think>\n", gen: str = "", *, model: str = "m"
+    ) -> None:
+        plane.register_actor_context(
+            req_id,
+            {"model": model, "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "read"}}]},
+            wait_for_prefill=True,
+        )
+        plane.register_actor_token_ids(req_id, tokenize(base), prompt_text=base)
+        if gen:
+            plane.append_actor_generated_token_ids(req_id, tokenize(gen))
+
     def _plane(self, engine: FakeEngine, feedback: FakeFeedback | None = None, *, max_draft_tokens: int = 128, prewarm_wait_s: float = 0.0, token_decoder=None) -> tuple[SelfSpeculationControlPlane, FakeFeedback]:
         fb = feedback or FakeFeedback()
         runner = SnapshotForkRunner(engine=engine, tokenizer=tokenize, max_draft_tokens=max_draft_tokens, prewarm_wait_s=prewarm_wait_s, token_decoder=token_decoder)
@@ -263,43 +275,23 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
             await plane_late.fork({"request_id": "late", "snapshot": {"generated_text": "thinking"}, "options": {"actor_profile": "qwen4_xml"}})
         self.assertTrue(late_engine.closed)
 
-        # In-flight fork that leads Actor with an exact matching prefix completes after Actor enters <tool_call>.
-        def on_lead_chunk(idx: int, _req: InferenceRequest) -> None:
-            if idx == 1:
-                plane_lead.append_actor_generated_token_ids("lead", tokenize("</think>\n<tool_call>\n<function="))
+        # In-flight fork leading or matching Actor's <tool_call> prefix completes without false supersession.
+        for req_id, actor_tail, chunk1, chunk2 in (
+            ("lead", "</think>\n<tool_call>\n<function=", "<function=read><parameter=path>", "a</parameter></function></tool_call>"),
+            ("eq", "</think>\n<tool_call>\n<function=read", "<function=read", "><parameter=path>a</parameter></function></tool_call>"),
+        ):
+            def _make_on_chunk(p: SelfSpeculationControlPlane, rid: str, tail: str):
+                return lambda idx, _req: p.append_actor_generated_token_ids(rid, tokenize(tail)) if idx == 1 else None
 
-        lead_engine = FakeEngine(
-            [
-                StreamChunk(text="<function=read><parameter=path>", token_ids=tokenize("<function=read><parameter=path>"), usage={"cache_read_tokens": 20}),
-                StreamChunk(text="a</parameter></function></tool_call>", token_ids=tokenize("a</parameter></function></tool_call>"), finish_reason="stop"),
-            ],
-            on_chunk=on_lead_chunk,
-        )
-        plane_lead, _ = self._plane(lead_engine, token_decoder=lambda _ids: "<think>\n")
-        plane_lead.register_actor_context("lead", {"model": "Qwen/Qwen4-35B", "messages": [{"role": "user", "content": "hi"}]})
-        plane_lead.register_actor_token_ids("lead", [1, 2, 3])
-        plane_lead.append_actor_generated_token_ids("lead", tokenize("thinking"))
-        lead_receipt = await plane_lead.fork({"request_id": "lead", "snapshot": {"generated_text": "thinking"}, "options": {"actor_profile": "qwen4_xml"}})
-        self.assertTrue(lead_receipt.registered)
-
-        # In-flight fork whose prefix matches Actor at equal length (within lag budget) is NOT falsely aborted.
-        def on_equal_chunk(idx: int, _req: InferenceRequest) -> None:
-            if idx == 1:
-                plane_eq.append_actor_generated_token_ids("eq", tokenize("</think>\n<tool_call>\n<function=read"))
-
-        eq_engine = FakeEngine(
-            [
-                StreamChunk(text="<function=read", token_ids=tokenize("<function=read"), usage={"cache_read_tokens": 20}),
-                StreamChunk(text="><parameter=path>a</parameter></function></tool_call>", token_ids=tokenize("><parameter=path>a</parameter></function></tool_call>"), finish_reason="stop"),
-            ],
-            on_chunk=on_equal_chunk,
-        )
-        plane_eq, _ = self._plane(eq_engine, token_decoder=lambda _ids: "<think>\n")
-        plane_eq.register_actor_context("eq", {"model": "Qwen/Qwen4-35B", "messages": [{"role": "user", "content": "hi"}]})
-        plane_eq.register_actor_token_ids("eq", [1, 2, 3])
-        plane_eq.append_actor_generated_token_ids("eq", tokenize("thinking"))
-        eq_receipt = await plane_eq.fork({"request_id": "eq", "snapshot": {"generated_text": "thinking"}, "options": {"actor_profile": "qwen4_xml"}})
-        self.assertTrue(eq_receipt.registered)
+            eng = FakeEngine([
+                StreamChunk(text=chunk1, token_ids=tokenize(chunk1), usage={"cache_read_tokens": 20}),
+                StreamChunk(text=chunk2, token_ids=tokenize(chunk2), finish_reason="stop"),
+            ])
+            p, _ = self._plane(eng, token_decoder=lambda _ids: "<think>\n")
+            eng.on_chunk = _make_on_chunk(p, req_id, actor_tail)
+            self._register_actor(p, req_id, base="abc", gen="thinking", model="Qwen/Qwen4-35B")
+            rec = await p.fork({"request_id": req_id, "snapshot": {"generated_text": "thinking"}, "options": {"actor_profile": "qwen4_xml"}})
+            self.assertTrue(rec.registered)
 
     async def test_plan_kv_shared_chat_request_reuses_actor_prefix(self) -> None:
         engine = FakeEngine()
@@ -578,9 +570,7 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
             ("close-full-nl", "plan\n</think>\n\n", '</think>\n\n<tool_call>\n{"name":"'),
         ):
             engine.requests.clear()
-            plane.register_actor_context(req_id, {"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "read"}}]}, wait_for_prefill=True)
-            plane.register_actor_token_ids(req_id, [ord(c) for c in base], prompt_text=base)
-            plane.append_actor_generated_token_ids(req_id, [ord(c) for c in gen])
+            self._register_actor(plane, req_id, base=base, gen=gen)
             receipt = await plane.fork({"request_id": req_id, "context": {}, "snapshot": {"attempt": 1}, "options": {"max_calls": 1}})
             self.assertTrue(receipt.registered)
             prompt_str = "".join(chr(t) for t in engine.requests[0].extra["prompt_token_ids"])
@@ -607,9 +597,7 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         plane.fork_runner.token_decoder = lambda ids: "".join(chr(int(t)) for t in ids)
         app = FastAPI()
         install_self_speculation_routes(app, plane, prewarmed_context=True)
-        plane.register_actor_context("cad-1", {"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "read"}}]}, wait_for_prefill=True)
-        plane.register_actor_token_ids("cad-1", [ord(c) for c in "prompt<think>\n"], prompt_text="prompt<think>\n")
-        plane.append_actor_generated_token_ids("cad-1", [ord(c) for c in "init"])
+        self._register_actor(plane, "cad-1", gen="init")
 
         async def _driver() -> None:
             await asyncio.wait_for(attempt1_done.wait(), timeout=1.0)
@@ -660,13 +648,7 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
             return "".join(chr(int(t)) for t in ids)
 
         plane.fork_runner.token_decoder = counting_decoder
-        plane.register_actor_context(
-            "early-stop-1",
-            {"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "read"}}]},
-            wait_for_prefill=True,
-        )
-        plane.register_actor_token_ids("early-stop-1", [ord(c) for c in "prompt<think>\n"], prompt_text="prompt<think>\n")
-        plane.append_actor_generated_token_ids("early-stop-1", [ord(c) for c in "plan"])
+        self._register_actor(plane, "early-stop-1", gen="plan")
         with self.assertRaisesRegex(ValueError, "no complete tool call"):
             await plane.fork({"request_id": "early-stop-1", "context": {}, "snapshot": {"attempt": 1}, "options": {}}, on_tool_call=lambda _c: None)
         # Stopped as soon as non-tool prose followed </tool_call>, before consuming trailing chunks.
@@ -755,9 +737,7 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         plane.fork_runner.token_decoder = lambda ids: "".join(chr(int(t)) for t in ids)
         app = FastAPI()
         install_self_speculation_routes(app, plane, prewarmed_context=True)
-        plane.register_actor_context("ov-1", {"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "read"}}]}, wait_for_prefill=True)
-        plane.register_actor_token_ids("ov-1", [ord(c) for c in "prompt<think>\n"], prompt_text="prompt<think>\n")
-        plane.append_actor_generated_token_ids("ov-1", [ord(c) for c in "plan1"])
+        self._register_actor(plane, "ov-1", gen="plan1")
 
         async def _driver() -> None:
             await asyncio.wait_for(sec1_started.wait(), timeout=1.0)

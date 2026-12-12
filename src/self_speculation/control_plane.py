@@ -69,6 +69,19 @@ GREEDY_ALT_MAX_LOGPROB = -math.log(2.0)
 NON_ACTIONABLE_BRANCH_MARKERS = ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>", "</tool_call>", "</function>")
 
 
+def _lru_put(cache: dict[Any, Any], key: Any, value: Any, limit: int) -> None:
+    cache.pop(key, None)
+    cache[key] = value
+    while len(cache) > limit:
+        del cache[next(iter(cache))]
+
+
+def _cancel_tasks(tasks: Iterable[asyncio.Task[Any]]) -> None:
+    for task in tuple(tasks):
+        if not task.done():
+            task.cancel()
+
+
 class ControlRequestClosedError(RuntimeError):
     """A late control update targeted a request that was already cleared."""
 
@@ -239,10 +252,7 @@ class CandidateBundleBuilder:
                 if resolved_boundary is not None and draft.boundary and draft.boundary.token_ids and len(self._boundary_cache) < MAX_CACHED_BOUNDARIES:
                     self._boundary_cache[resolved_boundary] = draft.boundary.token_ids
                 if cache_key is not None:
-                    self._draft_cache.pop(cache_key, None)
-                    self._draft_cache[cache_key] = (draft.text, draft.token_ids, draft.boundary)
-                    while len(self._draft_cache) > self.max_cached_drafts:
-                        del self._draft_cache[next(iter(self._draft_cache))]
+                    _lru_put(self._draft_cache, cache_key, (draft.text, draft.token_ids, draft.boundary), self.max_cached_drafts)
             drafts.append(draft)
         return DraftBundle(
             request_id=request_id, drafts=tuple(drafts),
@@ -1513,18 +1523,12 @@ class SelfSpeculationControlPlane:
         if ok and (sig := self._actor_req_prefix_sig.get(n)) is not None:
             ids = [int(t) for t in prompt_token_ids]
             text = str(prompt_text or "")
-            self._actor_prompt_id_cache.pop(sig, None)
-            self._actor_prompt_id_cache[sig] = (ids, text)
-            while len(self._actor_prompt_id_cache) > MAX_CACHED_ACTOR_PROMPTS:
-                del self._actor_prompt_id_cache[next(iter(self._actor_prompt_id_cache))]
+            _lru_put(self._actor_prompt_id_cache, sig, (ids, text), MAX_CACHED_ACTOR_PROMPTS)
             if text and ids and (kw_key := self._actor_thinking_kw_bytes.get(sig[0])) is not None:
                 with self._drafter_render_lock:
                     self._remember_rendered_prefix((sig[0], kw_key), text, ids)
                 if len(ids) > INCREMENTAL_TOKENIZE_BACKOFF_TOKENS and (root := self._actor_req_root.get(n)) is not None:
-                    self._warmed_conversation_roots.pop(root, None)
-                    self._warmed_conversation_roots[root] = None
-                    while len(self._warmed_conversation_roots) > MAX_CACHED_ACTOR_PROMPTS:
-                        del self._warmed_conversation_roots[next(iter(self._warmed_conversation_roots))]
+                    _lru_put(self._warmed_conversation_roots, root, None, MAX_CACHED_ACTOR_PROMPTS)
             if (ev := self._actor_sig_prefill.pop(sig, None)) is not None:
                 ev.set()
         if ok:
@@ -1532,10 +1536,7 @@ class SelfSpeculationControlPlane:
         return ok
 
     def _mark_prefix_warm(self, sig: tuple[str, bytes]) -> None:
-        self._warmed_prefix_sigs.pop(sig, None)
-        self._warmed_prefix_sigs[sig] = None
-        while len(self._warmed_prefix_sigs) > MAX_CACHED_ACTOR_PROMPTS:
-            del self._warmed_prefix_sigs[next(iter(self._warmed_prefix_sigs))]
+        _lru_put(self._warmed_prefix_sigs, sig, None, MAX_CACHED_ACTOR_PROMPTS)
 
     def prefix_signature(self, payload: Mapping[str, Any]) -> tuple[str, bytes] | None:
         return _chat_prefix_signature(payload)
@@ -1774,10 +1775,7 @@ class SelfSpeculationControlPlane:
                     suffix_ids = _cached_suffix_ids(suffix_text)
                     if drafter_cache_key is not None and rendered_ids:
                         tail = rendered[-min(len(rendered), ACTOR_PROMPT_TAIL_CHARS) :]
-                        self._drafter_prefix_id_cache.pop(drafter_cache_key, None)
-                        self._drafter_prefix_id_cache[drafter_cache_key] = (rendered_ids, tail)
-                        while len(self._drafter_prefix_id_cache) > MAX_CACHED_ACTOR_PROMPTS:
-                            del self._drafter_prefix_id_cache[next(iter(self._drafter_prefix_id_cache))]
+                        _lru_put(self._drafter_prefix_id_cache, drafter_cache_key, (rendered_ids, tail), MAX_CACHED_ACTOR_PROMPTS)
                     prompt_field: Any = [*rendered_ids, *suffix_ids] if rendered_ids else rendered + suffix_text
                     cache_mode = "actor_template"
         if cached is not None:
@@ -1920,9 +1918,7 @@ class SelfSpeculationControlPlane:
                 state.superseded_forks.add(previous)
                 previous.cancel()
         if not defer_secondary:
-            for previous_sec in tuple(state.secondary_tasks):
-                if not previous_sec.done():
-                    previous_sec.cancel()
+            _cancel_tasks(state.secondary_tasks)
         secondary_drafts: list[DraftRequest] = []
         deferred_secondary: list[asyncio.Task[tuple[DraftRequest, ...]]] = []
         fork_task: asyncio.Task[DraftRequest] = asyncio.create_task(
@@ -1942,9 +1938,7 @@ class SelfSpeculationControlPlane:
         try:
             draft = await fork_task
         except asyncio.CancelledError as error:
-            for sec_task in deferred_secondary:
-                if not sec_task.done():
-                    sec_task.cancel()
+            _cancel_tasks(deferred_secondary)
             if not fork_task.done():
                 fork_task.cancel()
                 await asyncio.gather(fork_task, return_exceptions=True)
@@ -1959,9 +1953,7 @@ class SelfSpeculationControlPlane:
                 ) from error
             raise
         except BaseException:
-            for sec_task in deferred_secondary:
-                if not sec_task.done():
-                    sec_task.cancel()
+            _cancel_tasks(deferred_secondary)
             raise
         finally:
             state.active_forks.discard(fork_task)
@@ -1969,9 +1961,7 @@ class SelfSpeculationControlPlane:
 
         async with state.lock:
             if state.closed or self._states.get(request_id) is not state or attempt < state.latest_fork_attempt:
-                for sec_task in deferred_secondary:
-                    if not sec_task.done():
-                        sec_task.cancel()
+                _cancel_tasks(deferred_secondary)
                 self._ensure_open(request_id, state)
                 raise ControlRequestClosedError(
                     f"self-speculation fork attempt {attempt} for {request_id!r} was superseded by attempt {state.latest_fork_attempt}"
@@ -1982,8 +1972,7 @@ class SelfSpeculationControlPlane:
                 state.latest_secondary_attempt = attempt
             elif deferred_secondary:
                 active_sec = [task for task in state.secondary_tasks if not task.done()]
-                for stale_sec in active_sec[: max(0, len(active_sec) - (FORK_MAX_SECONDARY_BRANCHES - 1))]:
-                    stale_sec.cancel()
+                _cancel_tasks(active_sec[: max(0, len(active_sec) - (FORK_MAX_SECONDARY_BRANCHES - 1))])
                 for sec_task in deferred_secondary:
                     self._schedule_secondary_drafts(request_id, state, sec_task, attempt)
             return await self._commit_bundle(
@@ -1995,33 +1984,31 @@ class SelfSpeculationControlPlane:
                 fallback_tokens=len(draft.token_ids),
             )
 
+    def _track_task(self, bucket: set[asyncio.Task[None]], coro: Any) -> None:
+        task = asyncio.create_task(coro)
+        bucket.add(task)
+        task.add_done_callback(bucket.discard)
+
+    def _publish_state_async(self, request_id: str, state: _ControlState, attempt: int) -> None:
+        combined = self._combined(request_id, state, wait_for_active=False)
+        reg_key = _bundle_registration_key(combined)
+        if state.last_submitted_key != reg_key:
+            self._schedule_background_feedback(request_id, state, combined, reg_key, attempt)
+
     def _schedule_early_draft(
-        self,
-        request_id: str,
-        state: _ControlState,
-        early_draft: DraftRequest,
-        attempt: int,
+        self, request_id: str, state: _ControlState, early_draft: DraftRequest, attempt: int
     ) -> None:
         async def _apply() -> None:
             async with state.lock:
                 if state.closed or self._states.get(request_id) is not state or attempt < state.latest_fork_attempt:
                     return
                 state.self_draft = early_draft
-                combined = self._combined(request_id, state, wait_for_active=False)
-                reg_key = _bundle_registration_key(combined)
-                if state.last_submitted_key != reg_key:
-                    self._schedule_background_feedback(request_id, state, combined, reg_key, attempt)
+                self._publish_state_async(request_id, state, attempt)
 
-        task = asyncio.create_task(_apply())
-        state.secondary_tasks.add(task)
-        task.add_done_callback(state.secondary_tasks.discard)
+        self._track_task(state.secondary_tasks, _apply())
 
     def _schedule_secondary_drafts(
-        self,
-        request_id: str,
-        state: _ControlState,
-        sec_task: asyncio.Task[tuple[DraftRequest, ...]],
-        attempt: int,
+        self, request_id: str, state: _ControlState, sec_task: asyncio.Task[tuple[DraftRequest, ...]], attempt: int
     ) -> None:
         async def _apply() -> None:
             try:
@@ -2034,55 +2021,28 @@ class SelfSpeculationControlPlane:
             if not sec_drafts:
                 return
             async with state.lock:
-                if (
-                    state.closed
-                    or self._states.get(request_id) is not state
-                    or attempt < state.latest_secondary_attempt
-                ):
+                if state.closed or self._states.get(request_id) is not state or attempt < state.latest_secondary_attempt:
                     return
                 state.latest_secondary_attempt = attempt
                 state.self_secondary_drafts = sec_drafts
-                combined = self._combined(request_id, state, wait_for_active=False)
-                reg_key = _bundle_registration_key(combined)
-                if state.last_submitted_key != reg_key:
-                    self._schedule_background_feedback(request_id, state, combined, reg_key, attempt)
+                self._publish_state_async(request_id, state, attempt)
 
-        task = asyncio.create_task(_apply())
-        state.secondary_tasks.add(task)
-        task.add_done_callback(state.secondary_tasks.discard)
+        self._track_task(state.secondary_tasks, _apply())
 
     def _schedule_background_feedback(
-        self,
-        request_id: str,
-        state: _ControlState,
-        combined: DraftBundle,
-        reg_key: tuple[Any, ...],
-        attempt: int,
+        self, request_id: str, state: _ControlState, combined: DraftBundle, reg_key: tuple[Any, ...], attempt: int
     ) -> None:
-        if (
-            state.inflight_feedback_key == reg_key
-            and any(not task.done() for task in state.pending_feedback_tasks)
-        ):
+        if state.inflight_feedback_key == reg_key and any(not t.done() for t in state.pending_feedback_tasks):
             return
-        for older in tuple(state.pending_feedback_tasks):
-            if not older.done():
-                older.cancel()
+        _cancel_tasks(state.pending_feedback_tasks)
         state.inflight_feedback_key = reg_key
 
         async def _run() -> None:
             try:
-                if (
-                    state.closed
-                    or self._states.get(request_id) is not state
-                    or state.last_submitted_key == reg_key
-                ):
+                if state.closed or self._states.get(request_id) is not state or state.last_submitted_key == reg_key:
                     return
                 receipt = await self.feedback.submit(combined)
-                if (
-                    receipt.registered
-                    and not state.closed
-                    and self._states.get(request_id) is state
-                ):
+                if receipt.registered and not state.closed and self._states.get(request_id) is state:
                     state.last_submitted_key = reg_key
                     state.last_submitted_receipt = receipt
             except (asyncio.CancelledError, ControlRequestClosedError, Exception):
@@ -2091,9 +2051,7 @@ class SelfSpeculationControlPlane:
                 if state.inflight_feedback_key == reg_key:
                     state.inflight_feedback_key = None
 
-        task = asyncio.create_task(_run())
-        state.pending_feedback_tasks.add(task)
-        task.add_done_callback(state.pending_feedback_tasks.discard)
+        self._track_task(state.pending_feedback_tasks, _run())
 
     async def clear(self, request_id: str) -> DraftVerificationOutcome | None:
         request_id = request_id.strip()
@@ -2105,21 +2063,12 @@ class SelfSpeculationControlPlane:
             state = self._states.pop(request_id, None)
             if state is not None:
                 state.closed = True
-                for task in tuple(state.active_forks):
-                    if not task.done():
-                        task.cancel()
+                _cancel_tasks(state.active_forks)
                 pending_secondary = tuple(state.secondary_tasks)
-                for sec_task in pending_secondary:
-                    if not sec_task.done():
-                        sec_task.cancel()
+                _cancel_tasks(pending_secondary)
                 pending_feedback = tuple(state.pending_feedback_tasks)
-                for fb_task in pending_feedback:
-                    if not fb_task.done():
-                        fb_task.cancel()
-            self._closed_requests.pop(request_id, None)
-            self._closed_requests[request_id] = None
-            while len(self._closed_requests) > self._max_closed_requests:
-                del self._closed_requests[next(iter(self._closed_requests))]
+                _cancel_tasks(pending_feedback)
+            _lru_put(self._closed_requests, request_id, None, self._max_closed_requests)
         if pending_secondary:
             await asyncio.gather(*pending_secondary, return_exceptions=True)
         if pending_feedback:
