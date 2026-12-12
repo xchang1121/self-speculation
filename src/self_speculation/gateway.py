@@ -127,6 +127,15 @@ class _DrafterBranchGroup:
     succeeded: bool = False
     failed: bool = False
 
+    async def notify(self) -> None:
+        async with self.changed:
+            self.changed.notify_all()
+
+    async def fail(self) -> None:
+        self.failed = True
+        self.primary_done = True
+        await self.notify()
+
 
 def make_jsonl_event_sink(path: Path) -> EventSink:
     """Create a line-buffered JSONL event logger for gateway telemetry."""
@@ -665,20 +674,14 @@ def create_gateway_app(
                 comp_resp = await client.send(comp_req, stream=True)
             except Exception:
                 if primary_group is not None:
-                    primary_group.failed = True
-                    primary_group.primary_done = True
-                    async with primary_group.changed:
-                        primary_group.changed.notify_all()
+                    await primary_group.fail()
                 release_prefill(False)
                 raise
             if comp_resp.status_code != 200 and primary_group is not None:
                 await comp_resp.aclose()
                 for opt in ("logprobs", "return_token_ids", "return_tokens_as_token_ids"):
                     comp_body.pop(opt, None)
-                primary_group.failed = True
-                primary_group.primary_done = True
-                async with primary_group.changed:
-                    primary_group.changed.notify_all()
+                await primary_group.fail()
                 primary_group = None
                 branch_mode = "independent"
                 comp_req = client.build_request(
@@ -733,8 +736,7 @@ def create_gateway_app(
                             primary_group.branches.append((prefix_toks, alt_text))
                             early_branches += 1
                         primary_group.succeeded = bool(primary_group.branches)
-                        async with primary_group.changed:
-                            primary_group.changed.notify_all()
+                        await primary_group.notify()
 
                     async def _publish_branches() -> None:
                         if primary_group is None or primary_group.primary_done:
@@ -747,8 +749,7 @@ def create_gateway_app(
                         else:
                             primary_group.failed = True
                         primary_group.primary_done = True
-                        async with primary_group.changed:
-                            primary_group.changed.notify_all()
+                        await primary_group.notify()
 
                     try:
                         if branch_seed_text:
@@ -892,10 +893,7 @@ def create_gateway_app(
 
                 return StreamingResponse(kv_chat_stream(), status_code=200, headers=comp_headers, media_type="text/event-stream")
             if primary_group is not None:
-                primary_group.failed = True
-                primary_group.primary_done = True
-                async with primary_group.changed:
-                    primary_group.changed.notify_all()
+                await primary_group.fail()
             release_prefill(False)
             await comp_resp.aclose()
 
