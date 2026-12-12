@@ -1057,7 +1057,7 @@ class SnapshotForkRunner:
             if secondary_finalized or branch_selector is None:
                 return
             secondary_finalized = True
-            _launch_secondary_branches(branch_selector.finish())
+            _launch_secondary_branches(branch_selector.finish(competitive_only=True))
 
         async def _cancel_secondary_tasks() -> None:
             pending = [t for t in secondary_tasks if not t.done()]
@@ -2668,8 +2668,7 @@ def install_self_speculation_routes(
                     except ValueError:
                         pass
                     after_len = max(cur_len, runner.actor_token_count(req_id) if after_tokens is None else after_tokens)
-                    step = max(after_len - cur_len, 1)
-                    last_len = after_len + step
+                    last_len = after_len
                     attempt += 1
                 queue.put_nowait(
                     json_dumps_bytes({
@@ -3097,7 +3096,7 @@ class StreamingLogprobBranchSelector:
             out.append((p, alt_id, alt_text))
         return out
 
-    def finish(self) -> list[tuple[int, int, str]]:
+    def finish(self, *, competitive_only: bool = False) -> list[tuple[int, int, str]]:
         if self._finished:
             return []
         self._finished = True
@@ -3111,10 +3110,11 @@ class StreamingLogprobBranchSelector:
                 if self._close_text in tail:
                     trimmed_len = idx if idx > 0 else trimmed_len
                     break
+        floor = (self._cum_lp + GREEDY_ALT_MAX_LOGPROB) if competitive_only else None
         remaining_best = [
             item
             for p, item in self._pos_best.items()
-            if p < trimmed_len and p not in self._emitted_pos
+            if p < trimmed_len and p not in self._emitted_pos and (floor is None or item[0] >= floor)
         ]
         remaining_best.sort(key=lambda item: (-item[0], item[1]))
         out: list[tuple[int, int, str]] = []
@@ -3125,7 +3125,11 @@ class StreamingLogprobBranchSelector:
             self._emitted_count += 1
             out.append((p, alt_id, alt_text))
         if self._emitted_count < self._limit and self._remainder:
-            extras = [item for item in self._remainder if item[1] < trimmed_len]
+            extras = [
+                item
+                for item in self._remainder
+                if item[1] < trimmed_len and (floor is None or item[0] >= floor)
+            ]
             extras.sort(key=lambda item: (-item[0], item[1]))
             for _, p, alt_id, alt_text in extras:
                 if self._emitted_count >= self._limit:
