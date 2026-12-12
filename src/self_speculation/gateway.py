@@ -611,13 +611,29 @@ def create_gateway_app(
         ):
             try:
                 prefix_sig = control_plane.prefix_signature(parsed_body)
-                raw_release_prefill = await control_plane.acquire_prefix_prefill(
-                    parsed_body, timeout_s=config.prewarm_wait_s, prefix_sig=prefix_sig, actor_request_id=actor_req_id
+                prefix_ctx = control_plane.resolve_prefix_context(
+                    parsed_body, prefix_sig=prefix_sig, actor_request_id=actor_req_id
                 )
+                raw_release_prefill = await control_plane.acquire_prefix_prefill(
+                    parsed_body,
+                    timeout_s=config.prewarm_wait_s,
+                    prefix_sig=prefix_sig,
+                    actor_request_id=actor_req_id,
+                    prefix_key=prefix_ctx[0] if prefix_ctx is not None else None,
+                )
+                if prefix_ctx is None:
+                    prefix_ctx = control_plane.resolve_prefix_context(
+                        parsed_body, prefix_sig=prefix_sig, actor_request_id=actor_req_id
+                    )
                 render = lambda m, t, kw: _apply_chat_template(tokenizer, m, t, tokenize=False, kwargs=dict(kw))
-                if control_plane.has_cached_prefix(prefix_sig):
+                pinned_key = prefix_ctx[0] if prefix_ctx is not None else None
+                if control_plane.has_cached_prefix(prefix_sig, prefix_key=pinned_key):
                     kv_plan = control_plane.plan_kv_shared_chat_request(
-                        parsed_body, render_prompt=render, encode_tokens=encode_draft, prefix_sig=prefix_sig
+                        parsed_body,
+                        render_prompt=render,
+                        encode_tokens=encode_draft,
+                        prefix_sig=prefix_sig,
+                        prefix_context=prefix_ctx,
                     )
                 else:
                     kv_plan = await asyncio.to_thread(
@@ -626,6 +642,7 @@ def create_gateway_app(
                         render_prompt=render,
                         encode_tokens=encode_draft,
                         prefix_sig=prefix_sig,
+                        prefix_context=prefix_ctx,
                     )
             except Exception as exc:
                 emit({"event": "drafter_kv_shared_err", "error": f"{type(exc).__name__}: {exc}"})

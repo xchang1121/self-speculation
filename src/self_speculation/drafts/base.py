@@ -248,14 +248,15 @@ class DraftBuilder(Protocol):
 
 @dataclass(slots=True)
 class DraftBuildCache:
-    """Shared deterministic cache for formatted and tokenized tool-call drafts across producers."""
+    """Shared deterministic cache for tokenized draft text and boundaries across producers."""
 
     max_entries: int = 512
     max_boundaries: int = 64
     _drafts: dict[tuple[object, ...], tuple[str, tuple[int, ...], DraftBoundary | None]] = field(
         default_factory=dict, init=False, repr=False
     )
-    _boundaries: dict[str, tuple[int, ...]] = field(default_factory=dict, init=False, repr=False)
+    _tokens: dict[tuple[object, ...], tuple[int, ...]] = field(default_factory=dict, init=False, repr=False)
+    _boundaries: dict[tuple[object, ...], tuple[int, ...]] = field(default_factory=dict, init=False, repr=False)
 
     def get_draft(self, key: tuple[object, ...]) -> tuple[str, tuple[int, ...], DraftBoundary | None] | None:
         hit = self._drafts.pop(key, None)
@@ -273,12 +274,28 @@ class DraftBuildCache:
         while len(self._drafts) > self.max_entries:
             self._drafts.pop(next(iter(self._drafts)))
 
-    def get_boundary(self, text: str) -> tuple[int, ...] | None:
-        return self._boundaries.get(text)
+    def get_tokens(self, key: tuple[object, ...]) -> tuple[int, ...] | None:
+        hit = self._tokens.pop(key, None)
+        if hit is not None:
+            self._tokens[key] = hit
+        return hit
 
-    def put_boundary(self, text: str, token_ids: tuple[int, ...]) -> None:
+    def put_tokens(self, key: tuple[object, ...], token_ids: tuple[int, ...]) -> None:
+        if self.max_entries <= 0:
+            return
+        self._tokens.pop(key, None)
+        self._tokens[key] = token_ids
+        while len(self._tokens) > self.max_entries:
+            self._tokens.pop(next(iter(self._tokens)))
+
+    def get_boundary(self, key: str | tuple[object, ...]) -> tuple[int, ...] | None:
+        k = (key,) if isinstance(key, str) else key
+        return self._boundaries.get(k)
+
+    def put_boundary(self, key: str | tuple[object, ...], token_ids: tuple[int, ...]) -> None:
+        k = (key,) if isinstance(key, str) else key
         if token_ids and len(self._boundaries) < self.max_boundaries:
-            self._boundaries[text] = token_ids
+            self._boundaries[k] = token_ids
 
 
 @dataclass(slots=True)
@@ -310,22 +327,16 @@ class ToolCallDraftBuilder:
             metadata={"fork_request_id": fork_request.request_id, "formats": tuple(c.format for c in tool_calls)},
         )
 
-    def _cache_key(self, tool_calls: tuple[ToolCall, ...]) -> tuple[object, ...] | None:
+    def _formatter_cache_key(self, tool_calls: tuple[ToolCall, ...]) -> tuple[object, ...] | None:
         if self.build_cache is None or self.build_cache.max_entries <= 0:
             return None
-        try:
-            call_key = tuple(
-                (
-                    c.name,
-                    json.dumps(c.arguments, sort_keys=True, ensure_ascii=False, separators=(",", ":")),
-                    c.format,
-                    c.index,
-                )
-                for c in tool_calls
-            )
-        except (TypeError, ValueError):
+        key_fn = getattr(self.formatter, "cache_key", None)
+        if not callable(key_fn):
             return None
-        return (*self.cache_scope, self.max_draft_tokens, self.tokenizer is not None, call_key)
+        fmt_key = key_fn(tool_calls)
+        if fmt_key is None:
+            return None
+        return (*self.cache_scope, self.max_draft_tokens, self.tokenizer is not None, fmt_key)
 
     async def build_for_request(
         self,
@@ -338,7 +349,7 @@ class ToolCallDraftBuilder:
         """Build a concrete-action draft without requiring a fork request."""
         if not tool_calls:
             raise ValueError("cannot build a draft without tool calls")
-        cache_key = self._cache_key(tool_calls)
+        cache_key = self._formatter_cache_key(tool_calls)
         cached = self.build_cache.get_draft(cache_key) if (cache_key is not None and self.build_cache is not None) else None
         if cached is not None:
             text, token_ids, boundary = cached
@@ -352,20 +363,26 @@ class ToolCallDraftBuilder:
             raise TypeError("draft formatter must return a non-empty string")
         token_ids: tuple[int, ...] = ()
         if self.tokenizer is not None:
-            token_ids = tuple(int(item) for item in await _resolve(self.tokenizer(text)))
-            if self.max_draft_tokens is not None:
-                token_ids = token_ids[: self.max_draft_tokens]
+            tok_key = (*self.cache_scope, self.max_draft_tokens, text)
+            cached_toks = self.build_cache.get_tokens(tok_key) if self.build_cache is not None else None
+            if cached_toks is not None:
+                token_ids = cached_toks
+            else:
+                token_ids = tuple(int(item) for item in await _resolve(self.tokenizer(text)))
+                if self.max_draft_tokens is not None:
+                    token_ids = token_ids[: self.max_draft_tokens]
+                if self.build_cache is not None:
+                    self.build_cache.put_tokens(tok_key, token_ids)
         boundary = self.boundary_resolver(tool_calls) if self.boundary_resolver is not None else None
         if boundary is not None and boundary.text and not boundary.token_ids and self.tokenizer is not None:
-            encoded_boundary = (
-                self.build_cache.get_boundary(boundary.text) if self.build_cache is not None else None
-            )
+            b_key = (*self.cache_scope, boundary.text)
+            encoded_boundary = self.build_cache.get_boundary(b_key) if self.build_cache is not None else None
             if not encoded_boundary:
                 encoded_boundary = tuple(int(item) for item in await _resolve(self.tokenizer(boundary.text)))
                 if not encoded_boundary:
                     raise ValueError("draft boundary tokenized to an empty sequence")
                 if self.build_cache is not None:
-                    self.build_cache.put_boundary(boundary.text, encoded_boundary)
+                    self.build_cache.put_boundary(b_key, encoded_boundary)
             boundary = DraftBoundary(text=boundary.text, token_ids=encoded_boundary)
         if cache_key is not None and self.build_cache is not None:
             self.build_cache.put_draft(cache_key, (text, token_ids, boundary))

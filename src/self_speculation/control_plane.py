@@ -1452,6 +1452,7 @@ def _bundle_registration_key(bundle: DraftBundle) -> tuple[Any, ...]:
             draft.token_ids,
             draft.prompt_token_count,
             draft.metadata.get("candidate_id"),
+            tuple(draft.metadata.get("candidate_ids") or ()),
             tuple(draft.metadata.get("sources") or ()),
         )
         for draft in bundle.drafts
@@ -1487,6 +1488,7 @@ class SelfSpeculationControlPlane:
         self._actor_thinking_kwargs: dict[str, dict[str, Any]] = {}
         self._actor_thinking_kw_bytes: dict[str, bytes] = {}
         self._actor_req_prefix_key: dict[str, tuple[str, bytes, bytes]] = {}
+        self._actor_req_kwargs: dict[str, tuple[dict[str, Any], bytes]] = {}
         self._actor_req_root: dict[str, tuple[str, bytes]] = {}
         self._actor_sig_prefill: dict[tuple[str, bytes, bytes], asyncio.Event] = {}
         self._actor_id_prefill: dict[str, asyncio.Event] = {}
@@ -1495,6 +1497,34 @@ class SelfSpeculationControlPlane:
         self._prefix_id_cache: dict[tuple[str, bytes, bytes], tuple[list[int], str]] = {}
         self._drafter_text_prefix_ring: dict[tuple[str, bytes], list[tuple[str, list[int]]]] = {}
         self._drafter_render_lock = threading.Lock()
+
+    def resolve_prefix_context(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        prefix_sig: tuple[str, bytes] | None = None,
+        actor_request_id: str | None = None,
+    ) -> tuple[tuple[str, bytes, bytes], dict[str, Any], bytes] | None:
+        """Freeze the Actor's template kwargs and prefix key for one KV-shared drafter request."""
+        sig = prefix_sig if prefix_sig is not None else _chat_prefix_signature(payload)
+        if sig is None:
+            return None
+        model = sig[0]
+        actor_id = str(actor_request_id or "").strip() or None
+        if actor_id:
+            pinned_kw = self._actor_req_kwargs.get(actor_id)
+            pinned_key = self._actor_req_prefix_key.get(actor_id)
+            if pinned_kw is not None and (pinned_key is None or pinned_key[0] == model):
+                actor_kw, kw_bytes = pinned_kw
+                return ((model, sig[1], kw_bytes), dict(actor_kw), kw_bytes)
+        actor_kw = self._actor_thinking_kwargs.get(model)
+        if actor_kw is None:
+            return None
+        kw_bytes = self._actor_thinking_kw_bytes.get(model)
+        if kw_bytes is None:
+            kw_bytes = json_dumps_bytes(actor_kw, sort_keys=True)
+            self._actor_thinking_kw_bytes[model] = kw_bytes
+        return ((model, sig[1], kw_bytes), dict(actor_kw), kw_bytes)
 
     def _prefix_cache_key(
         self,
@@ -1533,16 +1563,18 @@ class SelfSpeculationControlPlane:
                 kw_bytes = json_dumps_bytes(kw, sort_keys=True)
                 self._actor_thinking_kwargs[model] = kw
                 self._actor_thinking_kw_bytes[model] = kw_bytes
+                self._actor_req_kwargs[n] = (kw, kw_bytes)
                 if (sig := _chat_prefix_signature(provider_payload)) is not None:
                     prefix_key = (sig[0], sig[1], kw_bytes)
                     self._actor_req_prefix_key[n] = prefix_key
                     if (root := _conversation_root_key(provider_payload)) is not None:
                         self._actor_req_root[n] = root
-                    if wait_for_prefill and prefix_key not in self._prefix_id_cache and not self.has_warm_conversation_root(provider_payload):
+                    if wait_for_prefill and prefix_key not in self._warmed_prefix_keys and not self.has_warm_conversation_root(provider_payload):
                         self._actor_sig_prefill.setdefault(prefix_key, asyncio.Event())
                     while len(self._actor_req_prefix_key) > MAX_INFLIGHT_ACTOR_REQUESTS:
                         evicted_req = next(iter(self._actor_req_prefix_key))
                         evicted_key = self._actor_req_prefix_key.pop(evicted_req)
+                        self._actor_req_kwargs.pop(evicted_req, None)
                         self._actor_req_root.pop(evicted_req, None)
                         if (ev := self._actor_sig_prefill.pop(evicted_key, None)) is not None:
                             ev.set()
@@ -1565,6 +1597,7 @@ class SelfSpeculationControlPlane:
             ids = [int(t) for t in prompt_token_ids]
             text = str(prompt_text or "")
             _lru_put(self._prefix_id_cache, prefix_key, (ids, text), MAX_CACHED_ACTOR_PROMPTS)
+            self._mark_prefix_warm(prefix_key)
             if text and ids:
                 with self._drafter_render_lock:
                     self._remember_rendered_prefix((prefix_key[0], prefix_key[2]), text, ids)
@@ -1582,8 +1615,13 @@ class SelfSpeculationControlPlane:
     def prefix_signature(self, payload: Mapping[str, Any]) -> tuple[str, bytes] | None:
         return _chat_prefix_signature(payload)
 
-    def has_cached_prefix(self, sig: tuple[str, bytes] | None) -> bool:
-        key = self._prefix_cache_key(sig)
+    def has_cached_prefix(
+        self,
+        sig: tuple[str, bytes] | None,
+        *,
+        prefix_key: tuple[str, bytes, bytes] | None = None,
+    ) -> bool:
+        key = prefix_key if prefix_key is not None else self._prefix_cache_key(sig)
         return key is not None and key in self._prefix_id_cache
 
     def has_warm_conversation_root(self, payload: Mapping[str, Any]) -> bool:
@@ -1599,6 +1637,7 @@ class SelfSpeculationControlPlane:
         timeout_s: float,
         prefix_sig: tuple[str, bytes] | None = None,
         actor_request_id: str | None = None,
+        prefix_key: tuple[str, bytes, bytes] | None = None,
     ) -> Any:
         """Coalesce concurrent no-thinking drafters onto a single in-flight Actor or leader-Drafter prefill."""
         noop = lambda _warmed=False: None
@@ -1608,8 +1647,17 @@ class SelfSpeculationControlPlane:
         if sig is None:
             return noop
         actor_id = str(actor_request_id or "").strip() or None
-        prefix_key = self._prefix_cache_key(sig, actor_request_id=actor_id)
-        if prefix_key is None or prefix_key in self._prefix_id_cache or prefix_key in self._warmed_prefix_keys:
+        resolved_key = prefix_key if prefix_key is not None else self._prefix_cache_key(sig, actor_request_id=actor_id)
+        if resolved_key is None:
+            return noop
+        if resolved_key in self._warmed_prefix_keys:
+            return noop
+        ev = self._actor_sig_prefill.get(resolved_key)
+        if ev is not None and not ev.is_set():
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=timeout_s)
+            except asyncio.TimeoutError:
+                pass
             return noop
         if actor_id is not None and actor_id not in self._closed_requests and not self.has_warm_conversation_root(payload):
             actor_entry = self.fork_runner._actors.get(actor_id)
@@ -1625,18 +1673,18 @@ class SelfSpeculationControlPlane:
                 except asyncio.TimeoutError:
                     if self._actor_id_prefill.get(actor_id) is id_ev and not id_ev.is_set():
                         self._signal_actor_id_prefill(actor_id)
-                prefix_key = self._prefix_cache_key(sig, actor_request_id=actor_id)
-                if prefix_key is None or prefix_key in self._prefix_id_cache or prefix_key in self._warmed_prefix_keys:
+                resolved_key = self._prefix_cache_key(sig, actor_request_id=actor_id)
+                if resolved_key is None or resolved_key in self._warmed_prefix_keys:
                     return noop
-        ev = self._actor_sig_prefill.get(prefix_key)
-        if ev is not None and not ev.is_set():
-            try:
-                await asyncio.wait_for(ev.wait(), timeout=timeout_s)
-            except asyncio.TimeoutError:
-                pass
-            return noop
+                ev = self._actor_sig_prefill.get(resolved_key)
+                if ev is not None and not ev.is_set():
+                    try:
+                        await asyncio.wait_for(ev.wait(), timeout=timeout_s)
+                    except asyncio.TimeoutError:
+                        pass
+                    return noop
         leader = asyncio.Event()
-        self._actor_sig_prefill[prefix_key] = leader
+        self._actor_sig_prefill[resolved_key] = leader
         released = False
 
         def release(warmed: bool = False) -> None:
@@ -1645,9 +1693,9 @@ class SelfSpeculationControlPlane:
                 return
             released = True
             if warmed:
-                self._mark_prefix_warm(prefix_key)
-            if self._actor_sig_prefill.get(prefix_key) is leader:
-                del self._actor_sig_prefill[prefix_key]
+                self._mark_prefix_warm(resolved_key)
+            if self._actor_sig_prefill.get(resolved_key) is leader:
+                del self._actor_sig_prefill[resolved_key]
             leader.set()
 
         return release
@@ -1755,6 +1803,7 @@ class SelfSpeculationControlPlane:
         render_prompt: Any,
         encode_tokens: Any,
         prefix_sig: tuple[str, bytes] | None = None,
+        prefix_context: tuple[tuple[str, bytes, bytes], dict[str, Any], bytes] | None = None,
     ) -> dict[str, Any] | None:
         """Rewrite a no-thinking drafter chat request to share the active Actor's KV prefix cache."""
         if self.fork_runner is None or payload.get("request_id") or not payload.get("stream"):
@@ -1762,10 +1811,19 @@ class SelfSpeculationControlPlane:
         if not _is_thinking_disabled(payload):
             return None
         model = str(payload.get("model") or "").strip()
-        actor_kw = self._actor_thinking_kwargs.get(model)
         messages = payload.get("messages")
         tools = payload.get("tools")
-        if not model or actor_kw is None or not isinstance(messages, list) or not isinstance(tools, list) or not tools:
+        if prefix_context is not None:
+            prefix_key, actor_kw, kw_key = prefix_context
+        else:
+            actor_kw = self._actor_thinking_kwargs.get(model)
+            sig = prefix_sig if prefix_sig is not None else _chat_prefix_signature(payload)
+            kw_key = self._actor_thinking_kw_bytes.get(model)
+            if actor_kw is not None and kw_key is None:
+                kw_key = json_dumps_bytes(actor_kw, sort_keys=True)
+                self._actor_thinking_kw_bytes[model] = kw_key
+            prefix_key = (sig[0], sig[1], kw_key) if (sig is not None and kw_key is not None) else None
+        if not model or actor_kw is None or kw_key is None or not isinstance(messages, list) or not isinstance(tools, list) or not tools:
             return None
         tool_choice = payload.get("tool_choice")
         if tool_choice not in (None, "auto", "required"):
@@ -1781,12 +1839,6 @@ class SelfSpeculationControlPlane:
         if resolution is None:
             return None
         force_call = tool_choice == "required"
-        sig = prefix_sig if prefix_sig is not None else _chat_prefix_signature(payload)
-        kw_key = self._actor_thinking_kw_bytes.get(model)
-        if kw_key is None:
-            kw_key = json_dumps_bytes(actor_kw, sort_keys=True)
-            self._actor_thinking_kw_bytes[model] = kw_key
-        prefix_key = (sig[0], sig[1], kw_key) if sig is not None else None
         cached = self._prefix_id_cache.get(prefix_key) if prefix_key is not None else None
         token_cache = self.fork_runner._token_seq_cache
 
@@ -2186,10 +2238,12 @@ class SelfSpeculationControlPlane:
                 fallback_tokens=len(draft.token_ids),
                 required_keys=frozenset((_draft_identity(draft),)),
             )
+        raw_branches = _serialize_fork_branches((draft, *(() if defer_secondary else secondary_drafts)), attempt)
         if waiter is not None:
-            return await waiter
+            resolved = await waiter
+            return replace(resolved, details={**dict(resolved.details), "fork_branches": raw_branches})
         assert receipt is not None
-        return receipt
+        return replace(receipt, details={**dict(receipt.details), "fork_branches": raw_branches})
 
     def _track_task(self, bucket: set[asyncio.Task[None]], coro: Any) -> None:
         task = asyncio.create_task(coro)
@@ -2274,6 +2328,7 @@ class SelfSpeculationControlPlane:
             self.fork_runner.evict_cached_base(request_id)
         self._signal_actor_id_prefill(request_id)
         self._actor_req_root.pop(request_id, None)
+        self._actor_req_kwargs.pop(request_id, None)
         if (prefix_key := self._actor_req_prefix_key.pop(request_id, None)) is not None:
             if (ev := self._actor_sig_prefill.pop(prefix_key, None)) is not None:
                 ev.set()
@@ -2481,6 +2536,7 @@ def install_self_speculation_routes(
                         json_dumps_bytes({
                             "event": "branch_done",
                             "attempt": sec_attempt,
+                            "branches": list(_serialize_fork_branches(sec_drafts, sec_attempt)),
                             "receipt": _serialize_receipt(branch_receipt),
                         }) + b"\n"
                     )
@@ -2519,6 +2575,7 @@ def install_self_speculation_routes(
                             json_dumps_bytes({
                                 "event": "attempt_done",
                                 "attempt": attempt,
+                                "branches": list(receipt.details.get("fork_branches") or ()),
                                 "receipt": _serialize_receipt(receipt),
                             }) + b"\n"
                         )
@@ -2745,6 +2802,42 @@ def _merge_draft_metadata(primary: DraftRequest, duplicate: DraftRequest) -> Dra
         if isinstance(p_branch := primary.metadata.get("branch"), str) and p_branch:
             metadata["branch"] = p_branch
     return replace(primary, metadata=metadata)
+
+
+def _serialize_fork_branches(
+    drafts: Sequence[DraftRequest], default_attempt: int | None = None
+) -> tuple[dict[str, Any], ...]:
+    """Serialize unmerged fork branches independently from D3 token deduplication."""
+    out: list[dict[str, Any]] = []
+    for draft in drafts:
+        if not draft.tool_calls:
+            continue
+        meta = draft.metadata
+        raw_attempt = meta.get("origin_attempt")
+        attempt = (
+            raw_attempt
+            if isinstance(raw_attempt, int) and not isinstance(raw_attempt, bool)
+            else default_attempt
+        )
+        branch = meta.get("branch") if isinstance(meta.get("branch"), str) and meta.get("branch") else "primary"
+        calls = tuple(
+            {
+                "name": c.name,
+                "arguments": c.arguments,
+                "index": pos,
+                "position": pos,
+                "format": c.format,
+                **({"call_id": c.call_id} if c.call_id is not None else {}),
+            }
+            for pos, c in enumerate(draft.tool_calls)
+        )
+        entry: dict[str, Any] = {"branch": branch, "calls": calls}
+        if attempt is not None:
+            entry["attempt"] = attempt
+        if isinstance(fork := meta.get("fork"), Mapping):
+            entry["fork"] = dict(fork)
+        out.append(entry)
+    return tuple(out)
 
 
 def _receipt_with_bundle_observation(receipt: DraftReceipt, bundle: DraftBundle) -> DraftReceipt:
