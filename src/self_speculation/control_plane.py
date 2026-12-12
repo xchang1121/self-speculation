@@ -1517,6 +1517,7 @@ class SelfSpeculationControlPlane:
             if pinned_kw is not None and (pinned_key is None or pinned_key[0] == model):
                 actor_kw, kw_bytes = pinned_kw
                 return ((model, sig[1], kw_bytes), dict(actor_kw), kw_bytes)
+            return None
         actor_kw = self._actor_thinking_kwargs.get(model)
         if actor_kw is None:
             return None
@@ -1539,6 +1540,8 @@ class SelfSpeculationControlPlane:
             pinned = self._actor_req_prefix_key.get(actor_request_id)
             if pinned is not None and pinned[0] == sig[0]:
                 kw_bytes = pinned[2]
+            else:
+                return None
         if kw_bytes is None:
             kw_bytes = self._actor_thinking_kw_bytes.get(sig[0], b"")
         return (sig[0], sig[1], kw_bytes)
@@ -1648,17 +1651,16 @@ class SelfSpeculationControlPlane:
             return noop
         actor_id = str(actor_request_id or "").strip() or None
         resolved_key = prefix_key if prefix_key is not None else self._prefix_cache_key(sig, actor_request_id=actor_id)
-        if resolved_key is None:
+        if resolved_key is not None and resolved_key in self._warmed_prefix_keys:
             return noop
-        if resolved_key in self._warmed_prefix_keys:
-            return noop
-        ev = self._actor_sig_prefill.get(resolved_key)
-        if ev is not None and not ev.is_set():
-            try:
-                await asyncio.wait_for(ev.wait(), timeout=timeout_s)
-            except asyncio.TimeoutError:
-                pass
-            return noop
+        if resolved_key is not None:
+            ev = self._actor_sig_prefill.get(resolved_key)
+            if ev is not None and not ev.is_set():
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=timeout_s)
+                except asyncio.TimeoutError:
+                    pass
+                return noop
         if actor_id is not None and actor_id not in self._closed_requests and not self.has_warm_conversation_root(payload):
             actor_entry = self.fork_runner._actors.get(actor_id)
             if actor_entry is None or not actor_entry.prefill_ready:
@@ -1683,6 +1685,8 @@ class SelfSpeculationControlPlane:
                     except asyncio.TimeoutError:
                         pass
                     return noop
+        if resolved_key is None:
+            return noop
         leader = asyncio.Event()
         self._actor_sig_prefill[resolved_key] = leader
         released = False
