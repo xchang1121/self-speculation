@@ -434,22 +434,46 @@ def create_gateway_app(
         )
 
         class _InstrumentedControlPlane(SelfSpeculationControlPlane):
-            async def fork(self, payload: Mapping[str, Any], *, on_tool_call: Any = None):
+            async def fork(
+                self,
+                payload: Mapping[str, Any],
+                *,
+                on_tool_call: Any = None,
+                on_tool_call_event: Any = None,
+            ):
                 t0 = time.perf_counter()
                 first_call_ms: float | None = None
                 req_id = str(payload.get("request_id") or "")
                 snapshot = payload.get("snapshot")
                 attempt = snapshot.get("attempt") if isinstance(snapshot, Mapping) else None
 
-                def _wrapped_on_call(call: Any) -> None:
+                def _record_first_call() -> None:
                     nonlocal first_call_ms
                     if first_call_ms is None:
                         first_call_ms = round((time.perf_counter() - t0) * 1000, 2)
+
+                def _wrapped_on_call(call: Any) -> None:
+                    _record_first_call()
                     if on_tool_call is not None:
                         on_tool_call(call)
 
+                def _wrapped_on_call_event(call: Any, branch: str, position: int) -> None:
+                    _record_first_call()
+                    if on_tool_call_event is not None:
+                        on_tool_call_event(call, branch, position)
+
                 try:
-                    receipt = await super().fork(payload, on_tool_call=_wrapped_on_call)
+                    receipt = await super().fork(
+                        payload,
+                        on_tool_call=(
+                            _wrapped_on_call
+                            if (on_tool_call is not None or on_tool_call_event is None)
+                            else None
+                        ),
+                        on_tool_call_event=(
+                            _wrapped_on_call_event if on_tool_call_event is not None else None
+                        ),
+                    )
                     cands = (receipt.details.get("bundle") or {}).get("candidates") or ()
                     self_cand = next(
                         (c for c in cands if isinstance(c.get("fork"), dict)),
