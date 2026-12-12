@@ -315,6 +315,27 @@ def _coerce_tool_call_arguments(
 
 
 @dataclass(slots=True)
+class _ActorBoundaryState:
+    """Single incremental reasoning/tool-boundary state shared across all fork consumers for one Actor stream."""
+
+    rules_key: tuple[
+        tuple[tuple[tuple[int, ...], tuple[int, ...]], ...],
+        tuple[tuple[int, ...], ...],
+        bool,
+    ]
+    envelope_seqs: tuple[tuple[tuple[int, ...], tuple[int, ...]], ...]
+    boundary_seqs: tuple[tuple[int, ...], ...]
+    max_marker_len: int
+    cursor: int = 0
+    scanned: int = 0
+    active_close: tuple[int, ...] | None = None
+    last_close_end: int = -1
+    last_close_seq: tuple[int, ...] | None = None
+    tool_boundary_pos: int = -1
+    tool_boundary_seq: tuple[int, ...] | None = None
+
+
+@dataclass(slots=True)
 class _ActorCacheEntry:
     request: InferenceRequest | None = None
     prompt_ids: list[int] | None = None
@@ -325,6 +346,7 @@ class _ActorCacheEntry:
     prewarm_event: asyncio.Event | None = None
     token_event: asyncio.Event | None = None
     rendered_bases: dict[str, tuple[InferenceRequest, Any, str]] = field(default_factory=dict)
+    boundary_state: _ActorBoundaryState | None = None
 
 
 @dataclass(slots=True)
@@ -407,6 +429,8 @@ class SnapshotForkRunner:
         entry.prompt_ids = [int(token) for token in prompt_token_ids]
         if prompt_text is not None:
             entry.prompt_text = str(prompt_text)
+        if entry.boundary_state is not None:
+            entry.boundary_state = None
         self._wake_prewarm(entry)
         return True
 
@@ -420,6 +444,8 @@ class SnapshotForkRunner:
         cap = self.engine.capabilities.max_context_tokens or DEFAULT_MAX_GENERATED_TOKENS
         if len(entry.generated_ids) < cap:
             entry.generated_ids.extend(int(t) for t in token_ids[: cap - len(entry.generated_ids)])
+        if entry.boundary_state is not None:
+            self._advance_boundary_state(entry, entry.boundary_state)
         self._wake_prewarm(entry)
         self._wake_tokens(entry)
         return True
@@ -471,59 +497,116 @@ class SnapshotForkRunner:
                     seqs.append(ids)
         return tuple(seqs)
 
-    def actor_reasoning_boundary_state(
+    def _initial_active_close(
         self,
-        request_id: str,
-        envelope_seqs: Sequence[tuple[tuple[int, ...], tuple[int, ...]]],
-        boundary_seqs: Sequence[Sequence[int]],
-    ) -> tuple[tuple[int, ...] | None, bool, bool]:
-        """Return ``(active_close_seq, saw_reasoning_close, saw_tool_boundary_outside_reasoning)``."""
-        entry = self._actors.get(request_id)
-        if entry is None:
-            return (None, False, False)
-        active_close: tuple[int, ...] | None = None
+        entry: _ActorCacheEntry,
+        envelope_seqs: tuple[tuple[tuple[int, ...], tuple[int, ...]], ...],
+    ) -> tuple[int, ...] | None:
         if entry.prompt_text is not None:
             env = _active_envelope(entry.prompt_text, "", self.continuation_planner.envelopes)
             if env is not None:
-                active_close = self._token_seq_cache.get(env.close) or None
-        elif entry.prompt_ids:
+                return self._token_seq_cache.get(env.close) or None
+            return None
+        if entry.prompt_ids:
             tail = entry.prompt_ids[-ACTOR_PROMPT_TAIL_TOKENS:]
             best_pos = -1
+            active_close: tuple[int, ...] | None = None
             for open_ids, close_ids in envelope_seqs:
                 o_pos = _find_subsequence(tail, open_ids, 0)
                 if o_pos >= 0 and _find_subsequence(tail, close_ids, o_pos + len(open_ids)) < 0 and o_pos > best_pos:
                     best_pos = o_pos
                     active_close = close_ids
+            return active_close
+        return None
+
+    @staticmethod
+    def _advance_boundary_state(entry: _ActorCacheEntry, state: _ActorBoundaryState) -> None:
+        if state.tool_boundary_pos >= 0:
+            state.scanned = len(entry.generated_ids)
+            return
         gen = entry.generated_ids
-        pos = 0
-        saw_close = False
-        while pos < len(gen):
-            if active_close is not None:
-                c_pos = _find_subsequence(gen, active_close, pos)
+        total = len(gen)
+        if total <= state.scanned:
+            return
+        pos = state.cursor
+        while pos < total:
+            if state.active_close is not None:
+                c_pos = _find_subsequence(gen, state.active_close, pos)
                 if c_pos < 0:
-                    return (active_close, saw_close, False)
-                pos = c_pos + len(active_close)
-                active_close = None
-                saw_close = True
+                    state.cursor = max(pos, total - len(state.active_close) + 1)
+                    break
+                state.last_close_end = c_pos + len(state.active_close)
+                state.last_close_seq = state.active_close
+                state.active_close = None
+                pos = state.last_close_end
+                state.cursor = pos
                 continue
             b_pos = -1
-            for seq in boundary_seqs:
+            b_seq: tuple[int, ...] | None = None
+            for seq in state.boundary_seqs:
                 found = _find_subsequence(gen, seq, pos)
                 if found >= 0 and (b_pos < 0 or found < b_pos):
                     b_pos = found
-            o_best: tuple[int, int, tuple[int, ...] | None] = (-1, 0, None)
-            for open_ids, close_ids in envelope_seqs:
+                    b_seq = seq
+            o_pos = -1
+            o_len = 0
+            o_close: tuple[int, ...] | None = None
+            for open_ids, close_ids in state.envelope_seqs:
                 found = _find_subsequence(gen, open_ids, pos)
-                if found >= 0 and (o_best[0] < 0 or found < o_best[0]):
-                    o_best = (found, len(open_ids), close_ids)
-            if b_pos >= 0 and (o_best[0] < 0 or b_pos < o_best[0]):
-                return (None, saw_close, True)
-            if o_best[0] >= 0:
-                pos = o_best[0] + o_best[1]
-                active_close = o_best[2]
+                if found >= 0 and (o_pos < 0 or found < o_pos):
+                    o_pos = found
+                    o_len = len(open_ids)
+                    o_close = close_ids
+            if b_pos >= 0 and (o_pos < 0 or b_pos < o_pos):
+                state.tool_boundary_pos = b_pos
+                state.tool_boundary_seq = b_seq
+                state.cursor = b_pos
+                break
+            if o_pos >= 0:
+                state.active_close = o_close
+                pos = o_pos + o_len
+                state.cursor = pos
                 continue
+            state.cursor = max(pos, total - state.max_marker_len + 1)
             break
-        return (active_close, saw_close, False)
+        state.scanned = total
+
+    def ensure_actor_boundary_state(
+        self,
+        request_id: str,
+        envelope_seqs: Sequence[tuple[tuple[int, ...], tuple[int, ...]]],
+        boundary_seqs: Sequence[Sequence[int]],
+    ) -> _ActorBoundaryState | None:
+        """Return the single incremental boundary state for an Actor stream, re-initializing if rules change."""
+        entry = self._actors.get(request_id)
+        if entry is None:
+            return None
+        norm_env = tuple((tuple(o), tuple(c)) for o, c in envelope_seqs if o and c)
+        norm_bnd = tuple(tuple(s) for s in boundary_seqs if s)
+        rules_key = (norm_env, norm_bnd, entry.prompt_text is not None)
+        state = entry.boundary_state
+        if state is None or state.rules_key != rules_key:
+            max_len = max(
+                (
+                    len(seq)
+                    for seq in (
+                        *norm_bnd,
+                        *(o for o, _ in norm_env),
+                        *(c for _, c in norm_env),
+                    )
+                ),
+                default=1,
+            )
+            state = _ActorBoundaryState(
+                rules_key=rules_key,
+                envelope_seqs=norm_env,
+                boundary_seqs=norm_bnd,
+                max_marker_len=max_len,
+                active_close=self._initial_active_close(entry, norm_env),
+            )
+            entry.boundary_state = state
+        self._advance_boundary_state(entry, state)
+        return state
 
     async def tool_boundary_sequences(self, payload: Mapping[str, Any]) -> tuple[tuple[int, ...], ...]:
         options = payload.get("options") if isinstance(payload.get("options"), Mapping) else {}
@@ -546,15 +629,6 @@ class SnapshotForkRunner:
             return ()
         ids = await self._cached_tokenize(boundary)
         return (ids,) if ids else ()
-
-    def has_any_token_sequence(
-        self, request_id: str, sequences: Sequence[Sequence[int]], start_from: int = 0
-    ) -> bool:
-        entry = self._actors.get(request_id)
-        if entry is None or not sequences:
-            return False
-        gen = entry.generated_ids
-        return any(_find_subsequence(gen, seq, max(0, start_from - len(seq) + 1)) >= 0 for seq in sequences)
 
     async def wait_for_actor_tokens(
         self,
@@ -767,44 +841,56 @@ class SnapshotForkRunner:
             self.max_draft_tokens,
         )
         used_exact_token_ids = False
-        close_ids: tuple[int, ...] = ()
         boundary_ids: tuple[int, ...] = ()
         call_close_ids: tuple[int, ...] = ()
         fork_tc_ids: list[int] = []
         track_tc_prefix = False
-        actor_close_pos = -1
-        actor_boundary_pos = -1
-        last_checked_gen_len = 0
+        envelope_seqs: tuple[tuple[tuple[int, ...], tuple[int, ...]], ...] = ()
+        boundary_seqs: tuple[tuple[int, ...], ...] = ()
         if actor_prompt_ids is not None and entry is not None:
-            gen_ids = list(entry.generated_ids)
-            last_checked_gen_len = len(gen_ids)
-            if continuation.reasoning_format is not None:
-                envelope = next(
-                    (e for e in self.continuation_planner.envelopes if e.name == continuation.reasoning_format),
-                    None,
-                )
-                if envelope is not None:
-                    close_ids = await self._cached_tokenize(envelope.close)
+            envelope_seqs = await self.reasoning_envelope_sequences()
             boundary_ids = await self._cached_tokenize(continuation.boundary)
+            boundary_seqs = (boundary_ids,) if boundary_ids else ()
             call_close_ids = await self._cached_tokenize(close_text) if close_text else ()
             if max_calls == 1 and len(call_close_ids) == 1 and "stop_token_ids" not in extra:
                 extra["stop_token_ids"] = [call_close_ids[0]]
-            actor_close_pos, actor_boundary_pos = _boundary_status(gen_ids, close_ids, boundary_ids)
-            if actor_boundary_pos >= 0:
+            gen_ids = list(entry.generated_ids)
+            bstate = self.ensure_actor_boundary_state(request_id, envelope_seqs, boundary_seqs)
+            if bstate is not None and bstate.tool_boundary_pos >= 0:
                 raise ControlRequestClosedError("self-speculation fork superseded by actor tool call")
-            if actor_close_pos >= 0:
+            if bstate is not None and bstate.active_close is not None:
+                if continuation.reasoning_format is not None:
+                    suffix_text = continuation.forced_suffix
+                else:
+                    matched_env = next(
+                        (e for e in self.continuation_planner.envelopes if self._token_seq_cache.get(e.close) == bstate.active_close),
+                        None,
+                    )
+                    suffix_text = (
+                        f"{matched_env.close}{matched_env.close_trailing}{continuation.decoder_prefix}"
+                        if matched_env is not None
+                        else continuation.forced_suffix
+                    )
+            elif bstate is not None and bstate.last_close_end >= 0:
                 missing_trailing = ""
-                if continuation.close_trailing:
-                    post_close_ids = gen_ids[actor_close_pos + len(close_ids) :]
+                close_trailing = continuation.close_trailing
+                if not close_trailing and bstate.last_close_seq is not None:
+                    matched_env = next(
+                        (e for e in self.continuation_planner.envelopes if self._token_seq_cache.get(e.close) == bstate.last_close_seq),
+                        None,
+                    )
+                    close_trailing = matched_env.close_trailing if matched_env is not None else ""
+                if close_trailing:
+                    post_close_ids = gen_ids[bstate.last_close_end :]
                     if not post_close_ids:
-                        missing_trailing = continuation.close_trailing
-                    elif len(post_close_ids) <= len(continuation.close_trailing) and self.token_decoder is not None:
+                        missing_trailing = close_trailing
+                    elif len(post_close_ids) <= len(close_trailing) and self.token_decoder is not None:
                         decoded_post = self.token_decoder(post_close_ids)
                         if inspect.isawaitable(decoded_post):
                             decoded_post = await decoded_post
                         post_text = str(decoded_post or "")
-                        if continuation.close_trailing.startswith(post_text):
-                            missing_trailing = continuation.close_trailing[len(post_text) :]
+                        if close_trailing.startswith(post_text):
+                            missing_trailing = close_trailing[len(post_text) :]
                 suffix_text = missing_trailing + continuation.decoder_prefix
             else:
                 suffix_text = continuation.forced_suffix
@@ -949,14 +1035,19 @@ class SnapshotForkRunner:
             getattr(self.token_decoder, "__call__", None)
         )
 
+        def _actor_tool_boundary() -> tuple[int, tuple[int, ...] | None]:
+            if not boundary_seqs:
+                return (-1, None)
+            state = self.ensure_actor_boundary_state(request_id, envelope_seqs, boundary_seqs)
+            if state is None:
+                return (-1, None)
+            return (state.tool_boundary_pos, state.tool_boundary_seq)
+
         async def _run_one_secondary_branch(
             branch_idx: int,
             prefix_toks: list[int],
-            init_checked: int,
-            init_close: int,
-            init_boundary: int,
         ) -> tuple[tuple[ToolCall, ...], str] | None:
-            if init_boundary >= 0 or self._actors.get(request_id) is None:
+            if _actor_tool_boundary()[0] >= 0 or self._actors.get(request_id) is None:
                 return None
             try:
                 branch_seed_text = await _decode_ids(prefix_toks)
@@ -984,27 +1075,16 @@ class SnapshotForkRunner:
                 )
                 branch_decoder = self.parser_registry.decoder(decoder_name, initial_text=continuation.decoder_prefix)
                 branch_decoded: list[ToolCall] = list(branch_decoder.feed(StreamChunk(text=branch_seed_text)))
-                b_checked, b_close, b_boundary = init_checked, init_close, init_boundary
                 if not branch_decoded:
                     branch_iter = self.engine.stream(branch_req).__aiter__()
                     try:
                         async for bchunk in branch_iter:
-                            live_entry = self._actors.get(request_id)
-                            if live_entry is None:
+                            if self._actors.get(request_id) is None or _actor_tool_boundary()[0] >= 0:
                                 break
-                            if boundary_ids and len(live_entry.generated_ids) > b_checked:
-                                prev_len = b_checked
-                                b_checked = len(live_entry.generated_ids)
-                                b_close, b_boundary = _boundary_status(
-                                    live_entry.generated_ids, close_ids, boundary_ids,
-                                    close_pos=b_close, start_from=prev_len,
-                                )
-                                if b_boundary >= 0:
-                                    break
                             if b_newly := branch_decoder.feed(bchunk):
                                 branch_decoded.extend(b_newly)
                                 break
-                        if not branch_decoded and b_boundary < 0 and self._actors.get(request_id) is not None:
+                        if not branch_decoded and _actor_tool_boundary()[0] < 0 and self._actors.get(request_id) is not None:
                             branch_decoded.extend(branch_decoder.finish())
                     finally:
                         bclose = getattr(branch_iter, "aclose", None)
@@ -1029,7 +1109,7 @@ class SnapshotForkRunner:
             if (
                 not branches
                 or not base_prompt_token_ids
-                or actor_boundary_pos >= 0
+                or _actor_tool_boundary()[0] >= 0
                 or self._actors.get(request_id) is None
             ):
                 return
@@ -1040,13 +1120,7 @@ class SnapshotForkRunner:
                 prefix_toks = [*primary_token_ids[:pos], alt_id]
                 secondary_tasks.append(
                     asyncio.create_task(
-                        _run_one_secondary_branch(
-                            branch_idx,
-                            prefix_toks,
-                            last_checked_gen_len,
-                            actor_close_pos,
-                            actor_boundary_pos,
-                        )
+                        _run_one_secondary_branch(branch_idx, prefix_toks)
                     )
                 )
 
@@ -1113,31 +1187,23 @@ class SnapshotForkRunner:
                             stopped_early = True
                             break
                         raise ControlRequestClosedError(f"self-speculation request {request_id!r} closed")
-                    live_gen_ids = live_entry.generated_ids
-                    if boundary_ids and len(live_gen_ids) > last_checked_gen_len:
-                        prev_len = last_checked_gen_len
-                        last_checked_gen_len = len(live_gen_ids)
-                        if actor_boundary_pos < 0:
-                            actor_close_pos, actor_boundary_pos = _boundary_status(
-                                live_gen_ids, close_ids, boundary_ids,
-                                close_pos=actor_close_pos, start_from=prev_len,
+                    live_bpos, live_bseq = _actor_tool_boundary()
+                    if live_bpos >= 0:
+                        if not track_tc_prefix or not live_bseq:
+                            superseded = True
+                        else:
+                            actor_tc_tail = live_entry.generated_ids[live_bpos + len(live_bseq) :]
+                            common = min(len(actor_tc_tail), len(fork_tc_ids))
+                            superseded = (
+                                (bool(call_close_ids) and _find_subsequence(actor_tc_tail, call_close_ids) >= 0)
+                                or (common > 0 and fork_tc_ids[:common] != actor_tc_tail[:common])
+                                or (len(actor_tc_tail) > len(fork_tc_ids))
                             )
-                        if actor_boundary_pos >= 0:
-                            if not track_tc_prefix:
-                                superseded = True
-                            else:
-                                actor_tc_tail = live_gen_ids[actor_boundary_pos + len(boundary_ids) :]
-                                common = min(len(actor_tc_tail), len(fork_tc_ids))
-                                superseded = (
-                                    (bool(call_close_ids) and _find_subsequence(actor_tc_tail, call_close_ids) >= 0)
-                                    or (common > 0 and fork_tc_ids[:common] != actor_tc_tail[:common])
-                                    or (len(actor_tc_tail) > len(fork_tc_ids))
-                                )
-                            if superseded:
-                                if decoded:
-                                    stopped_early = True
-                                    break
-                                raise ControlRequestClosedError("self-speculation fork superseded by actor tool call")
+                        if superseded:
+                            if decoded:
+                                stopped_early = True
+                                break
+                            raise ControlRequestClosedError("self-speculation fork superseded by actor tool call")
                 if first_chunk_ms is None:
                     first_chunk_ms = (time.perf_counter() - fork_built_at) * 1000
                 output_chunks += int(chunk.has_output)
@@ -1368,23 +1434,6 @@ def _find_subsequence(haystack: Sequence[int], needle: Sequence[int], start: int
             return pos
         idx = pos + 1
     return -1
-
-
-def _boundary_status(
-    gen_ids: Sequence[int],
-    close_ids: Sequence[int],
-    boundary_ids: Sequence[int],
-    *,
-    close_pos: int = -1,
-    start_from: int = 0,
-) -> tuple[int, int]:
-    if close_ids and close_pos < 0:
-        close_pos = _find_subsequence(gen_ids, close_ids, start=max(0, start_from - len(close_ids) + 1))
-    if not boundary_ids or (close_ids and close_pos < 0):
-        return close_pos, -1
-    after_close = close_pos + len(close_ids) if close_pos >= 0 else 0
-    scan_start = max(after_close, start_from - len(boundary_ids) + 1) if start_from > 0 else after_close
-    return close_pos, _find_subsequence(gen_ids, boundary_ids, start=scan_start)
 
 
 def _trailing_exited_tool_calls(
@@ -2525,6 +2574,7 @@ def install_self_speculation_routes(
         stream_closed = False
         emitted = 0
         seen_by_attempt: dict[int, set[bytes]] = {}
+        primary_calls_by_attempt: dict[int, list[bytes]] = {}
 
         def _serialize_receipt(receipt: DraftReceipt) -> dict[str, Any]:
             return {
@@ -2546,6 +2596,10 @@ def install_self_speculation_routes(
                 if sig in bucket:
                     return
                 bucket.add(sig)
+                if branch == "primary":
+                    primary_calls_by_attempt.setdefault(attempt or 0, []).append(
+                        json_dumps_bytes({"p": pos, "n": call.name, "a": call.arguments}, sort_keys=True)
+                    )
             queue.put_nowait(
                 json_dumps_bytes({
                     "event": "tool_call",
@@ -2588,10 +2642,12 @@ def install_self_speculation_routes(
                 close_seqs = tuple(dict.fromkeys(close_ids for _, close_ids in envelope_seqs))
                 open_seqs = tuple(dict.fromkeys(open_ids for open_ids, _ in envelope_seqs))
                 boundary_seqs = await runner.tool_boundary_sequences(payload)
-                woke_on_close = False
+                last_close_forked_end = -1
                 checked_from = 0
                 last_len = 0
                 last_receipt: DraftReceipt | None = None
+                prev_primary_sig: tuple[bytes, ...] | None = None
+                converged = False
 
                 def _emit_secondary_ready(sec_attempt: int, sec_drafts: tuple[DraftRequest, ...]) -> None:
                     if stream_closed or not sec_drafts:
@@ -2615,15 +2671,17 @@ def install_self_speculation_routes(
                     )
 
                 while True:
-                    active_close, _, outside_before = runner.actor_reasoning_boundary_state(
-                        req_id, envelope_seqs, boundary_seqs
-                    )
-                    if outside_before:
+                    bstate = runner.ensure_actor_boundary_state(req_id, envelope_seqs, boundary_seqs)
+                    if bstate is not None and bstate.tool_boundary_pos >= 0:
                         break
+                    active_close = bstate.active_close if bstate is not None else None
+                    close_end = bstate.last_close_end if bstate is not None else -1
                     if active_close is not None:
                         wake_seqs: tuple[tuple[int, ...], ...] = (active_close,)
-                        wait_min_len: int | None = last_len
-                    elif woke_on_close:
+                        # When consecutive primary forks converge to identical calls inside reasoning, pause
+                        # redundant mid-reasoning reforks until the reasoning envelope closes.
+                        wait_min_len: int | None = None if converged else last_len
+                    elif close_end >= 0 and close_end == last_close_forked_end:
                         wake_seqs = (*boundary_seqs, *open_seqs)
                         wait_min_len = None
                     elif attempt == 1:
@@ -2641,15 +2699,16 @@ def install_self_speculation_routes(
                     )
                     if cur_len is None:
                         break
-                    active_after, saw_close, outside_boundary = runner.actor_reasoning_boundary_state(
-                        req_id, envelope_seqs, boundary_seqs
-                    )
-                    if outside_boundary:
+                    bstate_after = runner.ensure_actor_boundary_state(req_id, envelope_seqs, boundary_seqs)
+                    if bstate_after is not None and bstate_after.tool_boundary_pos >= 0:
                         break
-                    if active_after is not None:
-                        woke_on_close = False
-                    elif saw_close:
-                        woke_on_close = True
+                    close_end_after = bstate_after.last_close_end if bstate_after is not None else -1
+                    active_after = bstate_after.active_close if bstate_after is not None else None
+                    if active_after != active_close or close_end_after != close_end:
+                        converged = False
+                        prev_primary_sig = None
+                    if active_after is None and close_end_after >= 0:
+                        last_close_forked_end = close_end_after
                     checked_from = cur_len
                     step_payload = {**payload, "snapshot": {**base_snap, "attempt": attempt}}
                     after_tokens: int | None = None
@@ -2665,6 +2724,13 @@ def install_self_speculation_routes(
                             if isinstance(probe, Mapping) and probe.get("attempt") == attempt and isinstance(probe.get("after_tokens"), int):
                                 after_tokens = probe["after_tokens"]
                                 break
+                        cur_primary = tuple(primary_calls_by_attempt.get(attempt) or ())
+                        if cur_primary:
+                            if prev_primary_sig is not None and cur_primary == prev_primary_sig:
+                                converged = True
+                            else:
+                                converged = False
+                                prev_primary_sig = cur_primary
                         queue.put_nowait(
                             json_dumps_bytes({
                                 "event": "attempt_done",
