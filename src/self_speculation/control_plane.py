@@ -1612,6 +1612,7 @@ class SelfSpeculationControlPlane:
         self._actor_id_prefill: dict[str, asyncio.Event] = {}
         self._warmed_prefix_keys: dict[tuple[str, bytes, bytes], None] = {}
         self._warmed_conversation_roots: dict[tuple[str, bytes], None] = {}
+        self._conversation_root_kwargs: dict[tuple[str, bytes], tuple[dict[str, Any], bytes]] = {}
         self._prefix_id_cache: dict[tuple[str, bytes, bytes], tuple[list[int], str]] = {}
         self._drafter_text_prefix_ring: dict[tuple[str, bytes], list[tuple[str, list[int]]]] = {}
         self._drafter_render_lock = threading.Lock()
@@ -1635,6 +1636,10 @@ class SelfSpeculationControlPlane:
             if pinned_kw is not None and (pinned_key is None or pinned_key[0] == model):
                 actor_kw, kw_bytes = pinned_kw
                 return ((model, sig[1], kw_bytes), dict(actor_kw), kw_bytes)
+            if (root := _conversation_root_key(payload)) is not None and root in self._warmed_conversation_roots:
+                if (root_kw := self._conversation_root_kwargs.get(root)) is not None:
+                    actor_kw, kw_bytes = root_kw
+                    return ((model, sig[1], kw_bytes), dict(actor_kw), kw_bytes)
             return None
         actor_kw = self._actor_thinking_kwargs.get(model)
         if actor_kw is None:
@@ -1677,28 +1682,33 @@ class SelfSpeculationControlPlane:
         if not n:
             return False
         ok = bool(self.fork_runner.register_actor_context(n, provider_payload, wait_for_prefill=wait_for_prefill))
-        if ok and isinstance(provider_payload, Mapping) and _is_thinking_enabled(provider_payload):
-            model = str(provider_payload.get("model") or "").strip()
-            if model:
-                kw = _extract_template_kwargs(provider_payload)
-                kw_bytes = json_dumps_bytes(kw, sort_keys=True)
-                self._actor_thinking_kwargs[model] = kw
-                self._actor_thinking_kw_bytes[model] = kw_bytes
-                self._actor_req_kwargs[n] = (kw, kw_bytes)
-                if (sig := _chat_prefix_signature(provider_payload)) is not None:
-                    prefix_key = (sig[0], sig[1], kw_bytes)
-                    self._actor_req_prefix_key[n] = prefix_key
-                    if (root := _conversation_root_key(provider_payload)) is not None:
-                        self._actor_req_root[n] = root
-                    if wait_for_prefill and prefix_key not in self._warmed_prefix_keys and not self.has_warm_conversation_root(provider_payload):
-                        self._actor_sig_prefill.setdefault(prefix_key, asyncio.Event())
-                    while len(self._actor_req_prefix_key) > MAX_INFLIGHT_ACTOR_REQUESTS:
-                        evicted_req = next(iter(self._actor_req_prefix_key))
-                        evicted_key = self._actor_req_prefix_key.pop(evicted_req)
-                        self._actor_req_kwargs.pop(evicted_req, None)
-                        self._actor_req_root.pop(evicted_req, None)
-                        if (ev := self._actor_sig_prefill.pop(evicted_key, None)) is not None:
-                            ev.set()
+        if ok and isinstance(provider_payload, Mapping):
+            if _is_thinking_enabled(provider_payload):
+                model = str(provider_payload.get("model") or "").strip()
+                if model:
+                    kw = _extract_template_kwargs(provider_payload)
+                    kw_bytes = json_dumps_bytes(kw, sort_keys=True)
+                    self._actor_thinking_kwargs[model] = kw
+                    self._actor_thinking_kw_bytes[model] = kw_bytes
+                    self._actor_req_kwargs[n] = (kw, kw_bytes)
+                    if (sig := _chat_prefix_signature(provider_payload)) is not None:
+                        prefix_key = (sig[0], sig[1], kw_bytes)
+                        self._actor_req_prefix_key[n] = prefix_key
+                        if (root := _conversation_root_key(provider_payload)) is not None:
+                            self._actor_req_root[n] = root
+                            _lru_put(self._conversation_root_kwargs, root, (kw, kw_bytes), MAX_CACHED_ACTOR_PROMPTS)
+                        if wait_for_prefill and prefix_key not in self._warmed_prefix_keys and not self.has_warm_conversation_root(provider_payload):
+                            self._actor_sig_prefill.setdefault(prefix_key, asyncio.Event())
+                        while len(self._actor_req_prefix_key) > MAX_INFLIGHT_ACTOR_REQUESTS:
+                            evicted_req = next(iter(self._actor_req_prefix_key))
+                            evicted_key = self._actor_req_prefix_key.pop(evicted_req)
+                            self._actor_req_kwargs.pop(evicted_req, None)
+                            self._actor_req_root.pop(evicted_req, None)
+                            if (ev := self._actor_sig_prefill.pop(evicted_key, None)) is not None:
+                                ev.set()
+            elif (root := _conversation_root_key(provider_payload)) is not None:
+                self._warmed_conversation_roots.pop(root, None)
+                self._conversation_root_kwargs.pop(root, None)
         if not ok or not wait_for_prefill:
             self._signal_actor_id_prefill(n)
         return ok
@@ -1719,9 +1729,10 @@ class SelfSpeculationControlPlane:
             text = str(prompt_text or "")
             _lru_put(self._prefix_id_cache, prefix_key, (ids, text), MAX_CACHED_ACTOR_PROMPTS)
             self._mark_prefix_warm(prefix_key)
-            if text and ids:
-                with self._drafter_render_lock:
-                    self._remember_rendered_prefix((prefix_key[0], prefix_key[2]), text, ids)
+            if ids:
+                if text:
+                    with self._drafter_render_lock:
+                        self._remember_rendered_prefix((prefix_key[0], prefix_key[2]), text, ids)
                 if len(ids) > INCREMENTAL_TOKENIZE_BACKOFF_TOKENS and (root := self._actor_req_root.get(n)) is not None:
                     _lru_put(self._warmed_conversation_roots, root, None, MAX_CACHED_ACTOR_PROMPTS)
             if (ev := self._actor_sig_prefill.pop(prefix_key, None)) is not None:

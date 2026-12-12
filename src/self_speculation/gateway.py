@@ -621,13 +621,24 @@ def create_gateway_app(
             prefill_released = True
             raw_release_prefill(warmed)
 
-        def _remove_group_if_same(key: Any, group: _DrafterBranchGroup | None) -> None:
+        def _remove_group_if_same(keys: Any, group: _DrafterBranchGroup | None) -> None:
             if group is None:
                 return
-            if key is not None and drafter_branch_groups.get(key) is group:
-                drafter_branch_groups.pop(key, None)
-            if isinstance(key, tuple) and len(key) == 2 and drafter_branch_groups.get(key[0]) is group:
-                drafter_branch_groups.pop(key[0], None)
+            for key in keys if isinstance(keys, list) else (keys,):
+                if key is not None and drafter_branch_groups.get(key) is group:
+                    drafter_branch_groups.pop(key, None)
+
+        async def _fail_unstarted_batch_placeholders(group_id: str) -> None:
+            if not group_id:
+                return
+            stale = [
+                (k, g)
+                for k, g in list(drafter_branch_groups.items())
+                if not g.primary_started and g.primary_batch_id == group_id
+            ]
+            for k, g in stale:
+                _remove_group_if_same(k, g)
+                await g.fail()
 
         if (
             config.enable_kv_shared_drafter and is_chat and parsed_body is not None
@@ -676,9 +687,16 @@ def create_gateway_app(
                 kv_plan = None
             except BaseException:
                 _release_prefill(False)
+                if batch_group_id and batch_branch_index == 0:
+                    try:
+                        await asyncio.shield(_fail_unstarted_batch_placeholders(batch_group_id))
+                    except BaseException:
+                        pass
                 raise
             if kv_plan is None:
                 _release_prefill(False)
+                if batch_group_id and batch_branch_index == 0:
+                    await _fail_unstarted_batch_placeholders(batch_group_id)
 
         if kv_plan is not None and control_plane.fork_runner is not None:
             comp_body = dict(kv_plan["completion_body"])
@@ -709,20 +727,20 @@ def create_gateway_app(
                         drafter_branch_groups.pop(k, None)
                     prompt_digest = hashlib.sha256(array("q", raw_prompt).tobytes()).digest()
                     # Include generation compatibility parameters in the tree key so incompatible requests never share a tree.
-                    base_group_key = (
+                    batch_compat = (
                         kv_plan["model"],
-                        prompt_digest,
                         kv_plan.get("decoder_prefix") or "",
                         bool(parsed_body.get("parallel_tool_calls", True)),
                         comp_body.get("max_tokens"),
                     )
+                    base_group_key = (batch_compat, prompt_digest)
                     needed_branches = (
                         min(DRAFTER_MAX_BRANCHES, requested_branches - 1)
                         if requested_branches > 1
                         else DRAFTER_MAX_BRANCHES
                     )
                     labelled_slot = bool(batch_group_id and batch_branch_index is not None)
-                    batch_scoped_key = (base_group_key, batch_group_id) if labelled_slot else base_group_key
+                    batch_scoped_key = (batch_compat, "batch", batch_group_id) if labelled_slot else base_group_key
 
                     def _drop_if_failed(key: Any) -> _DrafterBranchGroup | None:
                         grp = drafter_branch_groups.get(key)
@@ -735,12 +753,13 @@ def create_gateway_app(
                         while len(drafter_branch_groups) > DRAFTER_MAX_BRANCH_GROUPS:
                             drafter_branch_groups.pop(next(iter(drafter_branch_groups)))
 
-                    def _start_primary(target_group: _DrafterBranchGroup, target_key: Any) -> None:
+                    def _start_primary(target_group: _DrafterBranchGroup, target_keys: list[Any]) -> None:
                         nonlocal primary_group, group_key, branch_mode
+                        target_group.prompt_ids = list(raw_prompt)
                         target_group.primary_started = True
                         target_group.max_branches = max(target_group.max_branches, needed_branches)
                         primary_group = target_group
-                        group_key = target_key
+                        group_key = target_keys
                         comp_body["temperature"] = 0.0
                         comp_body["logprobs"] = DRAFTER_BRANCH_TOP_LOGPROBS
                         comp_body["return_token_ids"] = True
@@ -753,10 +772,13 @@ def create_gateway_app(
                         shared_group = _drop_if_failed(base_group_key)
                         if batch_branch_index == 0:
                             if own_group is not None and not own_group.primary_started:
-                                _start_primary(own_group, batch_scoped_key)
+                                registered_keys = [batch_scoped_key]
                                 if shared_group is None:
                                     drafter_branch_groups[base_group_key] = own_group
+                                    registered_keys.append(base_group_key)
                                     _evict_group_overflow()
+                                _start_primary(own_group, registered_keys)
+                                await own_group.notify()
                             elif own_group is None:
                                 new_group = _DrafterBranchGroup(
                                     created_at=now_mono,
@@ -768,11 +790,13 @@ def create_gateway_app(
                                     max_branches=needed_branches,
                                     primary_started=True,
                                 )
+                                registered_keys = [batch_scoped_key]
                                 drafter_branch_groups[batch_scoped_key] = new_group
                                 if shared_group is None:
                                     drafter_branch_groups[base_group_key] = new_group
+                                    registered_keys.append(base_group_key)
                                 _evict_group_overflow()
-                                _start_primary(new_group, batch_scoped_key)
+                                _start_primary(new_group, registered_keys)
                             else:
                                 # Duplicate slot 0 for a batch whose primary already started runs independently.
                                 _release_prefill(False)
@@ -807,15 +831,29 @@ def create_gateway_app(
                                     drafter_branch_groups[batch_scoped_key] = wait_group
                                     _evict_group_overflow()
                             branch_entry: tuple[tuple[int, ...], str] | None = None
-                            deadline = time.perf_counter() + config.fork_timeout_s
+                            now_wait = time.perf_counter()
+                            arrival_deadline = now_wait + max(config.prewarm_wait_s, 0.0)
+                            deadline = now_wait + config.fork_timeout_s
                             async with wait_group.changed:
                                 while target_idx >= len(wait_group.branches) and not wait_group.primary_done:
-                                    remaining = deadline - time.perf_counter()
+                                    now_loop = time.perf_counter()
+                                    limit = deadline if wait_group.primary_started else min(deadline, arrival_deadline)
+                                    remaining = limit - now_loop
                                     if remaining <= 0:
+                                        if not wait_group.primary_started and not wait_group.primary_done:
+                                            _remove_group_if_same(batch_scoped_key, wait_group)
+                                            wait_group.failed = True
+                                            wait_group.primary_done = True
+                                            wait_group.changed.notify_all()
                                         break
                                     try:
                                         await asyncio.wait_for(wait_group.changed.wait(), timeout=remaining)
                                     except asyncio.TimeoutError:
+                                        if not wait_group.primary_started and not wait_group.primary_done:
+                                            _remove_group_if_same(batch_scoped_key, wait_group)
+                                            wait_group.failed = True
+                                            wait_group.primary_done = True
+                                            wait_group.changed.notify_all()
                                         break
                                 if target_idx < len(wait_group.branches):
                                     branch_entry = wait_group.branches[target_idx]
@@ -863,7 +901,7 @@ def create_gateway_app(
                             )
                             drafter_branch_groups[base_group_key] = new_group
                             _evict_group_overflow()
-                            _start_primary(new_group, base_group_key)
+                            _start_primary(new_group, [base_group_key])
                         else:
                             _release_prefill(False)
                             b_idx: int | None = None
