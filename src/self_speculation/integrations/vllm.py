@@ -995,13 +995,10 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
                 incoming_layout: list[tuple[tuple[object, ...], tuple[int, ...], tuple[int, ...], int]] = []
                 seen_ids: set[tuple[object, ...]] = set()
                 p_count = int(prompt_token_count)
-                for idx, (toks, btoks) in enumerate(zip(draft_token_ids, boundary_token_ids)):
+                for toks, btoks in zip(draft_token_ids, boundary_token_ids):
                     t_tup = tuple(int(t) for t in toks)
                     b_tup = tuple(int(t) for t in btoks)
-                    meta = candidate_metadata[idx] if (candidate_metadata and idx < len(candidate_metadata)) else None
-                    raw_cid = meta.get("candidate_id") if isinstance(meta, Mapping) else None
-                    cid = (str(raw_cid).strip() or None) if raw_cid is not None else None
-                    ident: tuple[object, ...] = ("id", cid) if cid is not None else ("tokens", t_tup, b_tup)
+                    ident: tuple[object, ...] = ("tokens", t_tup, b_tup, p_count)
                     if ident not in seen_ids:
                         seen_ids.add(ident)
                         incoming_layout.append((ident, t_tup, b_tup, p_count))
