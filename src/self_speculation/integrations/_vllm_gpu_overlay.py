@@ -267,6 +267,7 @@ class V2GPUOverlayEngine:
         self._free_slots: list[int] = list(range(max_slots - 1, -1, -1))
         self._slot_dirty: set[int] = set()
         self._slot_num_cands_cpu: dict[int, int] = {}
+        self._slot_layout: dict[int, tuple[tuple[tuple[object, ...], tuple[int, ...], tuple[int, ...], int], ...]] = {}
         self._ring_idx = 0
         self._initial_pending_meta: dict[
             int, tuple[int, str | None, tuple[str, ...], tuple[str, ...]]
@@ -311,14 +312,31 @@ class V2GPUOverlayEngine:
             and sum(len(c.token_ids) for c in cands) <= MAX_DRAFT_POOL
         )
 
-    def _upload_slot(self, slot: int, state: Any) -> None:
+    @staticmethod
+    def _bundle_layout(
+        state: Any,
+    ) -> tuple[tuple[tuple[object, ...], tuple[int, ...], tuple[int, ...], int], ...]:
+        return tuple(
+            (cand.identity, cand.token_ids, cand.boundary_token_ids, int(cand.prompt_token_count))
+            for cand in state.candidates
+        )
+
+    def _upload_slot(self, slot: int, state: Any, *, reuse_unchanged_prefix: bool = False) -> None:
         cands = state.candidates
         num_cands = len(cands)
+        new_layout = self._bundle_layout(state)
+        old_layout = self._slot_layout.get(slot) if reuse_unchanged_prefix else None
+        unchanged_prefix = 0
+        if old_layout is not None:
+            limit = min(len(old_layout), len(new_layout))
+            while unchanged_prefix < limit and old_layout[unchanged_prefix] == new_layout[unchanged_prefix]:
+                unchanged_prefix += 1
         meta = self._cand_meta_np[slot]
         meta[:, :num_cands] = 0
         meta[7, :num_cands] = -1
         b_np, d_np = self._bound_np[slot], self._draft_np[slot]
         b_cur = d_cur = 0
+        b_skip = d_skip = 0
         for idx, cand in enumerate(cands):
             bl, dl = len(cand.boundary_token_ids), len(cand.token_ids)
             meta[0, idx] = int(cand.prompt_token_count)
@@ -327,10 +345,13 @@ class V2GPUOverlayEngine:
             meta[3, idx] = d_cur
             meta[4, idx] = dl
             meta[5, idx] = 1 if cand.fired else (2 if getattr(cand, "diverged", False) else 0)
-            b_np[b_cur : b_cur + bl] = cand.boundary_token_ids
-            d_np[d_cur : d_cur + dl] = cand.token_ids
+            if idx >= unchanged_prefix:
+                b_np[b_cur : b_cur + bl] = cand.boundary_token_ids
+                d_np[d_cur : d_cur + dl] = cand.token_ids
             b_cur += bl
             d_cur += dl
+            if idx + 1 == unchanged_prefix:
+                b_skip, d_skip = b_cur, d_cur
             scan = state.boundary_scans.get((cand.prompt_token_count, cand.boundary_token_ids))
             if scan is not None:
                 meta[6, idx] = int(scan.scanned_length)
@@ -357,13 +378,46 @@ class V2GPUOverlayEngine:
                 self.slot_pending_tokens[slot, :plen].copy_(self._pend_tok_cpu[slot, :plen], non_blocking=True)
             self._cand_meta_gpu[slot].copy_(self._cand_meta_cpu[slot], non_blocking=True)
             self._slot_state_gpu[slot].copy_(self._slot_state_cpu[slot], non_blocking=True)
-            if b_cur > 0:
-                self.bound_pool[slot, :b_cur].copy_(self._bound_cpu[slot, :b_cur], non_blocking=True)
-            if d_cur > 0:
-                self.draft_pool[slot, :d_cur].copy_(self._draft_cpu[slot, :d_cur], non_blocking=True)
+            if b_cur > b_skip:
+                self.bound_pool[slot, b_skip:b_cur].copy_(self._bound_cpu[slot, b_skip:b_cur], non_blocking=True)
+            if d_cur > d_skip:
+                self.draft_pool[slot, d_skip:d_cur].copy_(self._draft_cpu[slot, d_skip:d_cur], non_blocking=True)
 
         self._slot_num_cands_cpu[slot] = num_cands
+        self._slot_layout[slot] = new_layout
         self._slot_dirty.discard(slot)
+
+    def prepare_bundle_update(
+        self,
+        request_id: str,
+        store: Any,
+        incoming_layout: tuple[tuple[tuple[object, ...], tuple[int, ...], tuple[int, ...], int], ...],
+    ) -> bool:
+        """Keep the resident slot if unchanged; otherwise settle old pending/steps before mutating."""
+        slot = self._req_to_slot.get(request_id)
+        if slot is None:
+            return False
+        if self._slot_layout.get(slot) == incoming_layout:
+            return True
+        if slot in self._slot_dirty:
+            self.sync_request_to_store(request_id, store, release=False)
+        return False
+
+    def finish_bundle_update(self, request_id: str, store: Any) -> None:
+        """Refresh a kept slot in place after store registration, or release it if unhostable."""
+        slot = self._req_to_slot.get(request_id)
+        if slot is None:
+            return
+        state = store.get_request_state(request_id)
+        if state is not None and self._can_host_bundle(state, MAX_K):
+            self._upload_slot(slot, state, reuse_unchanged_prefix=True)
+            return
+        self._req_to_slot.pop(request_id, None)
+        self._slot_num_cands_cpu.pop(slot, None)
+        self._slot_layout.pop(slot, None)
+        self._initial_pending_meta.pop(slot, None)
+        self._slot_dirty.discard(slot)
+        self._free_slots.append(slot)
 
     def sync_request_to_store(self, request_id: str, store: Any, *, release: bool = False) -> None:
         slot = self._req_to_slot.get(request_id)
@@ -378,6 +432,7 @@ class V2GPUOverlayEngine:
         if release:
             self._req_to_slot.pop(request_id, None)
             self._slot_num_cands_cpu.pop(slot, None)
+            self._slot_layout.pop(slot, None)
             self._free_slots.append(slot)
         if not dirty:
             return

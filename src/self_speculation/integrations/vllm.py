@@ -904,6 +904,21 @@ def _apply_2d_overlay(
                     ).to(device=device, non_blocking=True)
                     copied.index_copy_(0, row_indices, src)
                     return copied
+                if len(updates) > 1:
+                    rows: list[int] = []
+                    cols: list[int] = []
+                    vals: list[int] = []
+                    for index, tokens in updates:
+                        tlen = len(tokens)
+                        rows.extend([index] * tlen)
+                        cols.extend(range(tlen))
+                        vals.extend(tokens)
+                    if vals:
+                        row_t = torch.tensor(rows, dtype=torch.long).to(device=device, non_blocking=True)
+                        col_t = torch.tensor(cols, dtype=torch.long).to(device=device, non_blocking=True)
+                        val_t = torch.tensor(vals, dtype=copied.dtype).to(device=device, non_blocking=True)
+                        copied[row_t, col_t] = val_t
+                    return copied
                 for index, tokens in updates:
                     src = torch.tensor(tokens, dtype=copied.dtype).to(
                         device=device, non_blocking=True
@@ -971,7 +986,34 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
     ) -> dict[str, Any]:
         with self._alias_lock:
             previous = self._request_aliases.get(external_request_id or request_id)
-            self._sync_gpu(request_id, previous or "", release=True)
+            gpu = self._gpu_engine
+            if previous and previous != request_id:
+                self._sync_gpu(previous, release=True)
+            prepare_update = getattr(gpu, "prepare_bundle_update", None) if gpu is not None else None
+            finish_update = getattr(gpu, "finish_bundle_update", None) if gpu is not None else None
+            if gpu is not None and gpu.has_slot(request_id) and callable(prepare_update) and callable(finish_update):
+                incoming_layout: list[tuple[tuple[object, ...], tuple[int, ...], tuple[int, ...], int]] = []
+                seen_ids: set[tuple[object, ...]] = set()
+                p_count = int(prompt_token_count)
+                for idx, (toks, btoks) in enumerate(zip(draft_token_ids, boundary_token_ids)):
+                    t_tup = tuple(int(t) for t in toks)
+                    b_tup = tuple(int(t) for t in btoks)
+                    meta = candidate_metadata[idx] if (candidate_metadata and idx < len(candidate_metadata)) else None
+                    raw_cid = meta.get("candidate_id") if isinstance(meta, Mapping) else None
+                    cid = (str(raw_cid).strip() or None) if raw_cid is not None else None
+                    ident: tuple[object, ...] = ("id", cid) if cid is not None else ("tokens", t_tup, b_tup)
+                    if ident not in seen_ids:
+                        seen_ids.add(ident)
+                        incoming_layout.append((ident, t_tup, b_tup, p_count))
+                unchanged = prepare_update(request_id, self.store, tuple(incoming_layout))
+                receipt = super().register_draft_bundle(
+                    request_id, draft_token_ids, boundary_token_ids, prompt_token_count,
+                    candidate_metadata=candidate_metadata, external_request_id=external_request_id,
+                )
+                if not unchanged:
+                    finish_update(request_id, self.store)
+                return receipt
+            self._sync_gpu(request_id, release=True)
             return super().register_draft_bundle(
                 request_id, draft_token_ids, boundary_token_ids, prompt_token_count,
                 candidate_metadata=candidate_metadata, external_request_id=external_request_id,
@@ -1176,18 +1218,62 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
             lengths = total_len_buf[state_indices].tolist()
         else:
             lengths = [int(total_len_buf[idx]) for idx in state_indices]
-        items = [
-            (batch_index, request_id, tokens_buf[state_idx], int(seq_len))
-            for (batch_index, request_id, state_idx), seq_len in zip(
-                matched_rows, lengths
-            )
-            if int(seq_len) > 0
-        ]
-        if not items:
+        plans = store.plan_batch_reads(
+            [
+                (pos, request_id, int(seq_len))
+                for pos, ((_, request_id, _), seq_len) in enumerate(zip(matched_rows, lengths))
+                if int(seq_len) > 0
+            ]
+        )
+        if not plans:
             return result
+        is_device_tokens = (
+            getattr(getattr(tokens_buf, "device", None), "type", "cpu") != "cpu"
+            and callable(getattr(tokens_buf, "tolist", None))
+        )
+        sliced_rows: list[Sequence[int]] = []
+        if is_device_tokens:
+            try:
+                import torch
+
+                non_empty_slices = [
+                    tokens_buf[matched_rows[pos][2], lo:hi]
+                    for pos, _, lo, hi, _ in plans
+                    if hi > lo
+                ]
+                flat = torch.cat(non_empty_slices, dim=0).tolist() if non_empty_slices else []
+                cursor = 0
+                for _, _, lo, hi, _ in plans:
+                    span = max(0, hi - lo)
+                    sliced_rows.append(flat[cursor : cursor + span])
+                    cursor += span
+            except Exception:
+                is_device_tokens = False
+                sliced_rows.clear()
+        if not is_device_tokens:
+            for pos, _, lo, hi, _ in plans:
+                row_buf = tokens_buf[matched_rows[pos][2]]
+                if hi <= lo:
+                    sliced_rows.append(())
+                elif callable(getattr(row_buf, "tolist", None)):
+                    sliced_rows.append(row_buf[lo:hi].tolist())
+                else:
+                    sliced_rows.append(row_buf[lo:hi])
+        sliced_items = [
+            (
+                matched_rows[pos][0],
+                request_id,
+                sliced,
+                hi,
+                lo,
+                version,
+                tokens_buf[matched_rows[pos][2]],
+            )
+            for (pos, request_id, lo, hi, version), sliced in zip(plans, sliced_rows)
+        ]
         updates = [
             (row_index, proposal.token_ids)
-            for row_index, proposal in store.offer_batch(items, max_tokens=width)
+            for row_index, proposal in store.offer_sliced_batch(sliced_items, max_tokens=width)
         ]
         if not updates:
             return result

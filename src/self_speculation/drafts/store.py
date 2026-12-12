@@ -132,6 +132,7 @@ class _RequestDraft:
     boundary_scans: dict[tuple[int, tuple[int, ...]], _BoundaryScanState] = field(
         default_factory=dict
     )
+    version: int = 0
 
 
 class BoundaryDraftStore:
@@ -301,6 +302,7 @@ class BoundaryDraftStore:
                 pending=previous.pending if previous else None,
                 verification_steps=list(previous.verification_steps) if previous else [],
                 boundary_scans=dict(previous.boundary_scans) if previous else {},
+                version=(previous.version + 1) if previous else 1,
             )
             self._registrations += 1
             self._registered_candidates += len(candidates)
@@ -325,12 +327,15 @@ class BoundaryDraftStore:
         *,
         prompt_offset: int = 0,
     ) -> int | None:
-        prompt_start = max(prompt_offset, min(prompt_token_count, sequence_length))
-        if sequence_length - prompt_start < len(boundary_token_ids):
+        gen_start = min(prompt_token_count, sequence_length)
+        prompt_start = max(prompt_offset, gen_start)
+        if sequence_length - gen_start < len(boundary_token_ids):
             return None
         key = (prompt_token_count, boundary_token_ids)
         scan = state.boundary_scans.get(key)
         if scan is None or sequence_length < scan.scanned_length:
+            if sequence_length - prompt_start < len(boundary_token_ids):
+                return None
             found = _last_subsequence(
                 sequence_token_ids, boundary_token_ids, start=prompt_start, end=sequence_length, offset=prompt_offset
             )
@@ -344,7 +349,7 @@ class BoundaryDraftStore:
             if newer is not None:
                 scan.last_boundary_abs = newer
             scan.scanned_length = sequence_length
-        return scan.last_boundary_abs if scan.last_boundary_abs >= prompt_start else None
+        return scan.last_boundary_abs if scan.last_boundary_abs >= gen_start else None
 
     def _emit_proposal(
         self,
@@ -481,6 +486,89 @@ class BoundaryDraftStore:
             return None
         with self._lock:
             return self._offer_locked(request_id, sequence_token_ids, seq_len, max_tokens, prompt_offset)
+
+    def _required_read_start_locked(self, state: _RequestDraft, sequence_length: int) -> int | None:
+        if sequence_length <= 0:
+            return None
+        need_eval = False
+        lo = sequence_length
+        if state.pending is not None and sequence_length > state.pending.sequence_length:
+            need_eval = True
+            lo = min(lo, state.pending.sequence_length)
+        if state.last_offer_sequence_length != sequence_length:
+            for cand in state.candidates:
+                if cand.fired:
+                    continue
+                need_eval = True
+                gen_start = min(cand.prompt_token_count, sequence_length)
+                blen = len(cand.boundary_token_ids)
+                if sequence_length - gen_start < blen:
+                    continue
+                scan = state.boundary_scans.get((cand.prompt_token_count, cand.boundary_token_ids))
+                if scan is None or sequence_length < scan.scanned_length:
+                    lo = min(lo, gen_start)
+                else:
+                    if sequence_length > scan.scanned_length:
+                        lo = min(lo, max(gen_start, scan.scanned_length - blen + 1))
+                    if scan.last_boundary_abs >= gen_start:
+                        body_start = scan.last_boundary_abs + blen
+                        if sequence_length - body_start <= self.inject_window:
+                            if not cand.diverged:
+                                lo = min(lo, body_start)
+                            elif self.resync_anchor_tokens > 0:
+                                lo = min(lo, max(0, sequence_length - self.resync_anchor_tokens))
+                if self.resync_anchor_tokens > 0:
+                    lo = min(lo, max(0, sequence_length - self.resync_anchor_tokens))
+        return max(0, lo) if need_eval else None
+
+    def plan_batch_reads(
+        self,
+        requests: Sequence[tuple[int, str, int]],
+    ) -> list[tuple[int, str, int, int, int]]:
+        """Return merged ``(index, request_id, start, stop, version)`` slices needed per row."""
+        if not requests or not self._requests:
+            return []
+        planned: list[tuple[int, str, int, int, int]] = []
+        with self._lock:
+            for idx, request_id, seq_len in requests:
+                state = self._requests.get(request_id)
+                if state is None:
+                    continue
+                lo = self._required_read_start_locked(state, seq_len)
+                if lo is not None:
+                    planned.append((idx, request_id, lo, seq_len, state.version))
+        return planned
+
+    def offer_sliced_batch(
+        self,
+        items: Sequence[tuple[int, str, Sequence[int], int, int, int, Sequence[int]]],
+        *,
+        max_tokens: int | None = None,
+    ) -> list[tuple[int, DraftProposal]]:
+        """Offer from host-copied slices, falling back to full sequences if request state changed."""
+        if not items or not self._requests:
+            return []
+        if max_tokens is not None and max_tokens <= 0:
+            raise ValueError("max_tokens must be positive")
+        matched: list[tuple[int, DraftProposal]] = []
+        with self._lock:
+            for row_index, request_id, sliced, seq_len, row_offset, expected_version, fallback_seq in items:
+                state = self._requests.get(request_id)
+                if state is None:
+                    continue
+                if state.version == expected_version and row_offset + len(sliced) >= seq_len:
+                    req_lo = self._required_read_start_locked(state, seq_len)
+                    if req_lo is None:
+                        continue
+                    if row_offset <= req_lo:
+                        proposal = self._offer_locked(request_id, sliced, seq_len, max_tokens, row_offset)
+                    else:
+                        proposal = self._offer_locked(request_id, fallback_seq, seq_len, max_tokens, 0)
+                else:
+                    proposal = self._offer_locked(request_id, fallback_seq, seq_len, max_tokens, 0)
+                if proposal is not None:
+                    matched.append((row_index, proposal))
+        return matched
 
     def offer_batch(
         self,
