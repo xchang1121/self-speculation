@@ -606,6 +606,7 @@ class SnapshotForkRunner:
         payload: Mapping[str, Any],
         *,
         on_tool_call: Callable[[ToolCall], None] | None = None,
+        on_first_draft: Callable[[DraftRequest], None] | None = None,
         on_secondary_draft: Callable[[DraftRequest], None] | None = None,
         on_secondary_task: Callable[[asyncio.Task[tuple[DraftRequest, ...]]], None] | None = None,
     ) -> DraftRequest:
@@ -799,6 +800,25 @@ class SnapshotForkRunner:
         if decoder_name == "auto" and resolution is not None:
             decoder_name = resolution.profile.parser
         decoder = self.parser_registry.decoder(decoder_name, initial_text=continuation.decoder_prefix)
+        boundary_text = str(options.get("draft_boundary") or continuation.boundary)
+        if boundary_text != continuation.boundary:
+            raise ValueError(f"draft_boundary must match the selected tool-call format: expected {continuation.boundary!r}")
+        profile_map = resolution.to_mapping() if resolution is not None else None
+        draft_builder: ToolCallDraftBuilder | None = None
+
+        async def _get_draft_builder() -> ToolCallDraftBuilder:
+            nonlocal draft_builder
+            if draft_builder is None:
+                draft_boundary_ids = boundary_ids if boundary_ids else await self._cached_tokenize(boundary_text)
+                draft_builder = ToolCallDraftBuilder(
+                    formatter=self.formatter_registry.formatter(format_name) if resolution is not None else format_tool_call_draft,
+                    tokenizer=self._cached_tokenize,
+                    boundary_resolver=lambda _: DraftBoundary(text=boundary_text, token_ids=draft_boundary_ids),
+                    max_draft_tokens=effective_max_draft_tokens,
+                )
+            return draft_builder
+
+        early_draft_emitted = False
         inner_prefix = (
             continuation.decoder_prefix[len(continuation.boundary) :].lstrip()
             if continuation.boundary and continuation.decoder_prefix.startswith(continuation.boundary)
@@ -1077,6 +1097,26 @@ class SnapshotForkRunner:
                             if sig not in emitted_call_sigs:
                                 emitted_call_sigs.add(sig)
                                 on_tool_call(coerced)
+                    if (
+                        on_first_draft is not None
+                        and not early_draft_emitted
+                        and (self.cache_policy != "required" or cache_read_tokens > 0)
+                    ):
+                        early_draft_emitted = True
+                        early_sig = _calls_sig(coerced_batch)
+                        early_cid = "self:" + hashlib.sha256(early_sig).hexdigest()[:CANDIDATE_ID_HASH_LENGTH]
+                        early_draft = await (await _get_draft_builder()).build_for_request(
+                            coerced_batch,
+                            request_id=request_id,
+                            metadata={
+                                "candidate_id": early_cid,
+                                "candidate_index": "self",
+                                "sources": ("self-speculation",),
+                                "fork_request_id": fork_request.request_id,
+                                **({"profile": profile_map} if profile_map is not None else {}),
+                            },
+                        )
+                        on_first_draft(early_draft)
                     _finalize_secondary_branches(coerced_batch)
                     last_raw = newly_decoded[-1].raw or ""
                     buf = getattr(decoder, "buffer", "")
@@ -1137,21 +1177,11 @@ class SnapshotForkRunner:
             self.engine, self.cache_policy, reused_tokens=cache_read_tokens,
             prompt_tokens=context_budget.prompt_tokens if context_budget is not None else reported_prompt_tokens,
         )
-        boundary_text = str(options.get("draft_boundary") or continuation.boundary)
-        if boundary_text != continuation.boundary:
-            raise ValueError(f"draft_boundary must match the selected tool-call format: expected {continuation.boundary!r}")
         calls = _coerce_tool_call_arguments(decoded, actor_request.tools, format_name=format_name)
-        draft_boundary_ids = boundary_ids if boundary_ids else await self._cached_tokenize(boundary_text)
-        draft_builder = ToolCallDraftBuilder(
-            formatter=self.formatter_registry.formatter(format_name) if resolution is not None else format_tool_call_draft,
-            tokenizer=self._cached_tokenize,
-            boundary_resolver=lambda _: DraftBoundary(text=boundary_text, token_ids=draft_boundary_ids),
-            max_draft_tokens=effective_max_draft_tokens,
-        )
+        active_draft_builder = await _get_draft_builder()
         raw_sig = _calls_sig(calls)
         candidate_id = "self:" + hashlib.sha256(raw_sig).hexdigest()[:CANDIDATE_ID_HASH_LENGTH]
         fork_completed_at = time.perf_counter()
-        profile_map = resolution.to_mapping() if resolution is not None else None
         fork_meta: dict[str, Any] = {
             "prefill_wait_ms": prefill_wait_ms,
             "build_ms": (fork_built_at - build_started_at) * 1000,
@@ -1182,7 +1212,7 @@ class SnapshotForkRunner:
                 "max_context_tokens": context_budget.max_context_tokens,
                 "max_output_tokens": context_budget.max_output_tokens,
             }
-        primary_draft = await draft_builder.build_for_request(
+        primary_draft = await active_draft_builder.build_for_request(
             calls,
             request_id=request_id,
             metadata={
@@ -1216,7 +1246,7 @@ class SnapshotForkRunner:
                     seen_sigs.add(branch_sig)
                     b_cid = f"self:b{branch_idx}:" + hashlib.sha256(branch_sig).hexdigest()[:CANDIDATE_ID_HASH_LENGTH]
                     drafts.append(
-                        await draft_builder.build_for_request(
+                        await active_draft_builder.build_for_request(
                             branch_calls,
                             request_id=request_id,
                             metadata={
@@ -1381,6 +1411,7 @@ class _ControlState:
     secondary_tasks: set[asyncio.Task[None]] = field(default_factory=set)
     pending_feedback_tasks: set[asyncio.Task[None]] = field(default_factory=set)
     last_submitted_key: tuple[Any, ...] | None = None
+    inflight_feedback_key: tuple[Any, ...] | None = None
     last_submitted_receipt: DraftReceipt | None = None
     latest_fork_attempt: int = 0
     latest_secondary_attempt: int = 0
@@ -1883,6 +1914,7 @@ class SelfSpeculationControlPlane:
         state.latest_fork_attempt = attempt
         options = payload.get("options")
         defer_secondary = isinstance(options, Mapping) and bool(options.get("continuous", False))
+        async_feedback = isinstance(options, Mapping) and bool(options.get("async_feedback", False))
         for previous in tuple(state.active_forks):
             if not previous.done():
                 state.superseded_forks.add(previous)
@@ -1897,6 +1929,11 @@ class SelfSpeculationControlPlane:
             self.fork_runner.run(
                 payload,
                 on_tool_call=on_tool_call,
+                on_first_draft=(
+                    (lambda early: self._schedule_early_draft(request_id, state, early, attempt))
+                    if async_feedback
+                    else None
+                ),
                 on_secondary_draft=None if defer_secondary else secondary_drafts.append,
                 on_secondary_task=deferred_secondary.append if defer_secondary else None,
             )
@@ -1953,10 +1990,31 @@ class SelfSpeculationControlPlane:
                 draft.request_id,
                 state,
                 wait_for_active=False,
-                async_feedback=isinstance(options, Mapping) and bool(options.get("async_feedback", False)),
+                async_feedback=async_feedback,
                 attempt=attempt,
                 fallback_tokens=len(draft.token_ids),
             )
+
+    def _schedule_early_draft(
+        self,
+        request_id: str,
+        state: _ControlState,
+        early_draft: DraftRequest,
+        attempt: int,
+    ) -> None:
+        async def _apply() -> None:
+            async with state.lock:
+                if state.closed or self._states.get(request_id) is not state or attempt < state.latest_fork_attempt:
+                    return
+                state.self_draft = early_draft
+                combined = self._combined(request_id, state, wait_for_active=False)
+                reg_key = _bundle_registration_key(combined)
+                if state.last_submitted_key != reg_key:
+                    self._schedule_background_feedback(request_id, state, combined, reg_key, attempt)
+
+        task = asyncio.create_task(_apply())
+        state.secondary_tasks.add(task)
+        task.add_done_callback(state.secondary_tasks.discard)
 
     def _schedule_secondary_drafts(
         self,
@@ -2001,9 +2059,15 @@ class SelfSpeculationControlPlane:
         reg_key: tuple[Any, ...],
         attempt: int,
     ) -> None:
+        if (
+            state.inflight_feedback_key == reg_key
+            and any(not task.done() for task in state.pending_feedback_tasks)
+        ):
+            return
         for older in tuple(state.pending_feedback_tasks):
             if not older.done():
                 older.cancel()
+        state.inflight_feedback_key = reg_key
 
         async def _run() -> None:
             try:
@@ -2023,6 +2087,9 @@ class SelfSpeculationControlPlane:
                     state.last_submitted_receipt = receipt
             except (asyncio.CancelledError, ControlRequestClosedError, Exception):
                 return
+            finally:
+                if state.inflight_feedback_key == reg_key:
+                    state.inflight_feedback_key = None
 
         task = asyncio.create_task(_run())
         state.pending_feedback_tasks.add(task)
@@ -2542,21 +2609,6 @@ def parse_logprob_token_id(key: str, encode_tokens: Any = None) -> int | None:
     return None
 
 
-def trim_close_boundary_steps(
-    steps: Sequence[tuple[int, str, float, Mapping[int, float]]],
-    close_text: str,
-) -> Sequence[tuple[int, str, float, Mapping[int, float]]]:
-    """Exclude trailing outer close-tag tokens so branch points alter call name or arguments."""
-    if not close_text or not steps:
-        return steps
-    tail_text = ""
-    for idx in range(len(steps) - 1, -1, -1):
-        tail_text = steps[idx][1] + tail_text
-        if close_text in tail_text:
-            return steps[:idx] or steps
-    return steps
-
-
 class StreamingLogprobBranchSelector:
     """Exact branch-and-bound online selector for greedy logprob tree branching.
 
@@ -2713,22 +2765,6 @@ class StreamingLogprobBranchSelector:
         return out
 
 
-def select_logprob_branch_points(
-    steps: Sequence[tuple[int, str, float, Mapping[int, float]]],
-    decode_token: Any,
-    *,
-    limit: int,
-    close_text: str = "",
-) -> list[tuple[int, int, str]]:
-    """Rank distinct actionable single-token branch points by exact joint prefix log-probability."""
-    if limit <= 0 or not steps:
-        return []
-    selector = StreamingLogprobBranchSelector(decode_token, limit=limit, close_text=close_text, trim_close=False)
-    for chosen_id, chosen_text, chosen_lp, top_alts in steps:
-        selector.feed(chosen_id, chosen_text, chosen_lp, top_alts, certify=False)
-    return selector.finish()
-
-
 __all__ = [
     "CandidateBundleBuilder",
     "ControlRequestClosedError",
@@ -2737,6 +2773,4 @@ __all__ = [
     "StreamingLogprobBranchSelector",
     "install_self_speculation_routes",
     "parse_logprob_token_id",
-    "select_logprob_branch_points",
-    "trim_close_boundary_steps",
 ]

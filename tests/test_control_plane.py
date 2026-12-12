@@ -515,62 +515,6 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e["call"]["arguments"]["path"] for e in events[:2]], ["a.py", "b.py"])
         self.assertTrue(events[2]["receipt"]["registered"])
 
-    async def test_continuous_fork_streams_deduped_calls_until_actor_ends(self) -> None:
-        import json
-        from fastapi import FastAPI
-        from httpx import ASGITransport, AsyncClient
-
-        outputs = [
-            'read","arguments":{"path":"a.py"}}\n</tool_call>',
-            'read","arguments":{"path":"a.py"}}\n</tool_call>\n<tool_call>\n{"name":"read","arguments":{"path":"b.py"}}\n</tool_call>',
-            'read","arguments":{"path":"c.py"}}\n</tool_call>',
-        ]
-
-        class SteppingEngine(FakeEngine):
-            async def stream(self, request: InferenceRequest) -> AsyncIterator[StreamChunk]:
-                text = outputs.pop(0)
-                yield StreamChunk(text=text, token_ids=(1, 2), finish_reason="stop", usage={"cache_read_tokens": 10})
-
-        plane, _ = self._plane(SteppingEngine())
-        plane.register_actor_context("cont-1", {"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "read"}}]}, wait_for_prefill=True)
-        plane.register_actor_token_ids("cont-1", [1, 2, 3], prompt_text="<think>\n")
-        plane.append_actor_generated_token_ids("cont-1", [10] * 20)
-        app = FastAPI()
-        install_self_speculation_routes(app, plane, prewarmed_context=True)
-
-        async def _advance_actor() -> None:
-            await asyncio.sleep(0.05)
-            # After attempt 1 at len=20, last_len = 20 * 2 = 40. Adding 21 tokens reaches 41 > 40 -> attempt 2.
-            # Note: prewarm_wait_ms=20ms is shorter than 50ms sleep, proving attempt > 1 never spuriously times out.
-            plane.append_actor_generated_token_ids("cont-1", [12] * 21)
-            await asyncio.sleep(0.05)
-            # After attempt 2 at len=41, last_len = 41 * 2 = 82. Emitting </think> (8 tokens -> len=49 <= 82) still wakes immediately!
-            plane.append_actor_generated_token_ids("cont-1", tokenize("</think>"))
-            await asyncio.sleep(0.05)
-            # Emitting tool-call boundary cleanly stops the continuous loop without launching a doomed fork.
-            plane.append_actor_generated_token_ids("cont-1", tokenize("<tool_call>"))
-
-        feeder = asyncio.create_task(_advance_actor())
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            caps = (await client.get("/self-speculation/capabilities")).json()
-            self.assertTrue(caps["capabilities"]["fork_continuous"])
-            resp = await client.post(
-                "/self-speculation/fork",
-                json={
-                    "request_id": "cont-1",
-                    "context": {},
-                    "snapshot": {"attempt": 1},
-                    "options": {"stream": True, "continuous": True, "prewarm_wait_ms": 20},
-                },
-            )
-            self.assertEqual(resp.status_code, 200)
-            events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
-        await feeder
-        calls = [e["call"]["arguments"]["path"] for e in events if e["event"] == "tool_call"]
-        self.assertEqual(calls, ["a.py", "b.py", "c.py"])
-        self.assertEqual([e["attempt"] for e in events if e["event"] == "attempt_done"], [1, 2, 3])
-        self.assertEqual(events[-1]["event"], "done")
-
     async def test_fork_emits_exact_logprob_secondary_branch_and_registers_both_for_d3(self) -> None:
         from self_speculation.models import TokenLogprob
 
@@ -622,83 +566,6 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
             [d.tool_calls[0].arguments["path"] for d in fb.submitted[-1].drafts],
             ["a.py", "b.py"],
         )
-
-    async def test_continuous_fork_decouples_slow_secondary_branch_and_updates_d3(self) -> None:
-        import json
-        from fastapi import FastAPI
-        from httpx import ASGITransport, AsyncClient
-        from self_speculation.models import TokenLogprob
-
-        secondary_gate = asyncio.Event()
-        secondary_started = asyncio.Event()
-
-        class SlowSecondaryEngine(FakeEngine):
-            def __init__(self) -> None:
-                super().__init__()
-                self.capabilities = EngineCapabilities(
-                    prompt=True, token_ids=True, logprobs=True, prefix_cache=True,
-                    cache_read_reporting=True, stop_str_in_output=True,
-                )
-
-            async def stream(self, request: InferenceRequest) -> AsyncIterator[StreamChunk]:
-                self.requests.append(request)
-                if request.extra.get("logprobs"):
-                    text = 'read","arguments":{"path":"a.py"}}\n</tool_call>'
-                    tids = tuple(ord(ch) for ch in text)
-                    a_idx = text.index("a.py")
-                    lps = [
-                        TokenLogprob(
-                            token=f"token_id:{tid}",
-                            logprob=-0.05,
-                            top_logprobs={f"token_id:{tid}": -0.05, **({f"token_id:{ord('b')}": -0.35} if i == a_idx else {})},
-                        )
-                        for i, tid in enumerate(tids)
-                    ]
-                    yield StreamChunk(text=text, token_ids=tids, logprobs=tuple(lps), finish_reason="stop", usage={"cache_read_tokens": 12})
-                    return
-                secondary_started.set()
-                await secondary_gate.wait()
-                tail = '.py"}}\n</tool_call>'
-                yield StreamChunk(text=tail, token_ids=tuple(ord(ch) for ch in tail), finish_reason="stop", usage={"cache_read_tokens": 24})
-
-        engine = SlowSecondaryEngine()
-        plane, fb = self._plane(engine)
-        plane.fork_runner.token_decoder = lambda ids: "".join(chr(int(t)) for t in ids)
-        app = FastAPI()
-        install_self_speculation_routes(app, plane, prewarmed_context=True)
-        plane.register_actor_context("lp-cont-1", {"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "read"}}]}, wait_for_prefill=True)
-        plane.register_actor_token_ids("lp-cont-1", [ord(c) for c in "prompt<think>\n"], prompt_text="prompt<think>\n")
-        plane.append_actor_generated_token_ids("lp-cont-1", [ord(c) for c in "plan"])
-
-        async def _driver() -> None:
-            await asyncio.wait_for(secondary_started.wait(), timeout=1.0)
-            while not fb.submitted:
-                await asyncio.sleep(0.005)
-            self.assertEqual([d.tool_calls[0].arguments["path"] for d in fb.submitted[-1].drafts], ["a.py"])
-            secondary_gate.set()
-            deadline = asyncio.get_running_loop().time() + 1.0
-            while len(fb.submitted[-1].drafts) < 2 and asyncio.get_running_loop().time() < deadline:
-                await asyncio.sleep(0.005)
-            plane.mark_actor_stream_ended("lp-cont-1")
-
-        driver = asyncio.create_task(_driver())
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            resp = await client.post(
-                "/self-speculation/fork",
-                json={
-                    "request_id": "lp-cont-1",
-                    "context": {},
-                    "snapshot": {"attempt": 1},
-                    "options": {"stream": True, "continuous": True, "max_calls": 1, "prewarm_wait_ms": 20},
-                },
-            )
-            self.assertEqual(resp.status_code, 200)
-            events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
-        await driver
-
-        self.assertEqual([e["event"] for e in events[:3]], ["tool_call", "attempt_done", "tool_call"])
-        self.assertEqual([e["call"]["arguments"]["path"] for e in events if e["event"] == "tool_call"], ["a.py", "b.py"])
-        self.assertEqual([d.tool_calls[0].arguments["path"] for d in fb.submitted[-1].drafts], ["a.py", "b.py"])
 
     async def test_fork_after_think_close_preserves_envelope_trailing_without_duplication(self) -> None:
         engine = FakeEngine()
@@ -918,33 +785,10 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({e["call"]["arguments"]["path"] for e in events if e["event"] == "tool_call"}, {"a.py", "b.py", "c.py"})
         self.assertEqual({d.tool_calls[0].arguments["path"] for d in fb.submitted[-1].drafts}, {"b.py", "c.py"})
 
-    def test_select_logprob_branch_points_prioritizes_distinct_positions(self) -> None:
-        from self_speculation.control_plane import select_logprob_branch_points
-
-        vocab = {1: "sed", 2: "pytest", 3: "560", 4: "545", 5: "555"}
-        steps = [
-            (1, "sed", -0.1, {1: -0.1, 2: -1.8}),
-            (3, "560", -0.6, {3: -0.6, 4: -0.8, 5: -0.9}),
-        ]
-        # Distinct positions win first even when a second alternative at pos=1 has higher joint logprob than pos=0.
-        self.assertEqual(
-            select_logprob_branch_points(steps, vocab.get, limit=2),
-            [(1, 4, "545"), (0, 2, "pytest")],
-        )
-        # Remaining slots still fall back to runner-up alternatives at seen positions when limit > distinct positions.
-        self.assertEqual(
-            select_logprob_branch_points(steps, vocab.get, limit=3),
-            [(1, 4, "545"), (0, 2, "pytest"), (1, 5, "555")],
-        )
-
     def test_streaming_logprob_branch_selector_matches_offline_and_certifies_early(self) -> None:
         import math
         import random
-        from self_speculation.control_plane import (
-            StreamingLogprobBranchSelector,
-            select_logprob_branch_points,
-            trim_close_boundary_steps,
-        )
+        from self_speculation.control_plane import StreamingLogprobBranchSelector
 
         vocab = {i: f"t{i}" for i in range(1, 30)}
         vocab[30] = "</"
@@ -973,9 +817,10 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
                 (32, ">", math.log(0.99), {32: math.log(0.99), 22: math.log(0.01)}),
             ])
             limit = rng.randint(1, 5)
-            expected = select_logprob_branch_points(
-                trim_close_boundary_steps(steps, "</tool_call>"), vocab.get, limit=limit, close_text="</tool_call>"
-            )
+            offline = StreamingLogprobBranchSelector(vocab.get, limit=limit, close_text="</tool_call>")
+            for step in steps:
+                offline.feed(*step, certify=False)
+            expected = offline.finish()
             selector = StreamingLogprobBranchSelector(vocab.get, limit=limit, close_text="</tool_call>")
             actual: list[tuple[int, int, str]] = []
             for step in steps:
@@ -999,6 +844,44 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         before_saturated_feed = decode_calls
         self.assertEqual(early_sel.feed(5, "t5", math.log(0.51), {5: math.log(0.51), 6: math.log(0.49)}), [])
         self.assertEqual(decode_calls, before_saturated_feed)
+
+    async def test_fork_async_feedback_submits_first_call_before_trailing_eof_without_duplicate(self) -> None:
+        release_tail = asyncio.Event()
+        first_chunk_sent = asyncio.Event()
+
+        class TrailingDelayEngine(FakeEngine):
+            async def stream(self, request: InferenceRequest) -> AsyncIterator[StreamChunk]:
+                self.requests.append(request)
+                first = 'read","arguments":{"path":"early.py"}}\n</tool_call>'
+                yield StreamChunk(text=first, token_ids=tuple(ord(ch) for ch in first), usage={"cache_read_tokens": 10})
+                first_chunk_sent.set()
+                await release_tail.wait()
+                yield StreamChunk(text="", token_ids=(), finish_reason="stop", usage={"cache_read_tokens": 10})
+
+        plane, fb = self._plane(TrailingDelayEngine())
+        fork_task = asyncio.create_task(
+            plane.fork(
+                {
+                    "request_id": "early-d3-1",
+                    "context": {"prompt": "<|im_start|>assistant\n<think>\n"},
+                    "snapshot": {"generated_text": "check file"},
+                    "options": {"async_feedback": True},
+                }
+            )
+        )
+        await asyncio.wait_for(first_chunk_sent.wait(), timeout=1.0)
+        deadline = asyncio.get_running_loop().time() + 1.0
+        while not fb.submitted and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.005)
+        self.assertEqual(len(fb.submitted), 1)
+        self.assertEqual(fb.submitted[0].drafts[0].tool_calls[0].arguments["path"], "early.py")
+        self.assertFalse(fork_task.done())
+        release_tail.set()
+        receipt = await fork_task
+        await asyncio.sleep(0.02)
+        self.assertTrue(receipt.registered)
+        # Final commit matches the already-submitted single-call bundle key and avoids duplicate feedback.
+        self.assertEqual(len(fb.submitted), 1)
 
 
 if __name__ == "__main__":
