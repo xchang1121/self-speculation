@@ -728,11 +728,7 @@ def create_gateway_app(
                             _apply_close_stop()
                             branch_seed_text = tokenizer.decode(list(prefix_toks), skip_special_tokens=False)
                             branch_mode = f"branch_{b_idx}"
-                        elif (
-                            existing_group.primary_done
-                            and not existing_group.failed
-                            and (not existing_group.branches or float(comp_body.get("temperature") or 0.0) == 0.0)
-                        ):
+                        elif existing_group.primary_done and not existing_group.failed:
                             skip_mode = "skipped_empty" if not existing_group.branches else "skipped_exhausted"
                             async def empty_branch_stream():
                                 chat_id = f"chatcmpl-kv-{uuid.uuid4().hex[:CHAT_COMPLETION_ID_HEX_LENGTH]}"
