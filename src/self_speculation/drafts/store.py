@@ -265,7 +265,7 @@ class BoundaryDraftStore:
             *((candidate_id,) if candidate_id is not None else ()),
             *_metadata_strings(draft.metadata.get("candidate_ids")),
         )))
-        identity: tuple[object, ...] = ("id", candidate_id) if candidate_id is not None else ("tokens", token_ids, boundary_tokens)
+        identity: tuple[object, ...] = ("tokens", token_ids, boundary_tokens, draft.prompt_token_count)
         return _CandidateDraft(
             token_ids=token_ids, boundary_token_ids=boundary_tokens, prompt_token_count=draft.prompt_token_count,
             identity=identity, candidate_id=candidate_id, candidate_ids=candidate_ids,
@@ -274,12 +274,26 @@ class BoundaryDraftStore:
 
     def register_bundle(self, bundle: DraftBundle) -> DraftReceipt:
         candidates: list[_CandidateDraft] = []
-        seen: set[tuple[object, ...]] = set()
+        by_identity: dict[tuple[object, ...], int] = {}
         for draft in bundle.drafts:
             candidate = self._candidate(draft)
-            if candidate.identity not in seen:
-                seen.add(candidate.identity)
+            pos = by_identity.get(candidate.identity)
+            if pos is None:
+                by_identity[candidate.identity] = len(candidates)
                 candidates.append(candidate)
+            else:
+                existing = candidates[pos]
+                merged_ids = tuple(dict.fromkeys((*existing.candidate_ids, *candidate.candidate_ids)))
+                merged_sources = tuple(dict.fromkeys((*existing.sources, *candidate.sources)))
+                candidates[pos] = _CandidateDraft(
+                    token_ids=existing.token_ids,
+                    boundary_token_ids=existing.boundary_token_ids,
+                    prompt_token_count=existing.prompt_token_count,
+                    identity=existing.identity,
+                    candidate_id=existing.candidate_id or candidate.candidate_id,
+                    candidate_ids=merged_ids,
+                    sources=merged_sources,
+                )
         if not candidates:
             raise ValueError("draft bundle has no distinct candidates")
 

@@ -30,6 +30,7 @@ from .drafts import (
     default_tool_call_formatter_registry,
     format_tool_call_draft,
 )
+from .drafts.base import DraftBuildCache
 from .drafts.formatters import tool_call_syntax
 from .engines import (
     ForkCachePolicy,
@@ -141,11 +142,7 @@ class CandidateBundleBuilder:
         default_factory=default_tool_call_formatter_registry
     )
     max_cached_drafts: int = 512
-    _draft_cache: dict[
-        tuple[object, ...],
-        tuple[str, tuple[int, ...], DraftBoundary | None],
-    ] = field(default_factory=dict, init=False, repr=False)
-    _boundary_cache: dict[str, tuple[int, ...]] = field(default_factory=dict, init=False, repr=False)
+    draft_cache: DraftBuildCache = field(default_factory=lambda: DraftBuildCache(max_entries=512, max_boundaries=MAX_CACHED_BOUNDARIES))
 
     def __post_init__(self) -> None:
         if self.max_candidates <= 0:
@@ -156,6 +153,7 @@ class CandidateBundleBuilder:
             raise ValueError("default_format must not be empty")
         if self.max_cached_drafts < 0:
             raise ValueError("max_cached_drafts must be non-negative")
+        self.draft_cache.max_entries = self.max_cached_drafts
 
     async def build(self, payload: Mapping[str, Any]) -> DraftBundle:
         request_id = _payload_request_id(payload)
@@ -196,10 +194,12 @@ class CandidateBundleBuilder:
             formatter=self.formatter_registry.formatter(format_name) if resolution is not None else format_tool_call_draft,
             tokenizer=self.tokenizer,
             boundary_resolver=(
-                (lambda _: DraftBoundary(text=resolved_boundary, token_ids=self._boundary_cache.get(resolved_boundary, ())))
+                (lambda _: DraftBoundary(text=resolved_boundary))
                 if resolved_boundary is not None else default_draft_boundary
             ),
             max_draft_tokens=max_draft_tokens,
+            build_cache=self.draft_cache,
+            cache_scope=(format_name, resolved_boundary, resolution is not None),
         )
         profile_map = resolution.to_mapping() if resolution is not None else None
         drafts: list[DraftRequest] = []
@@ -230,28 +230,9 @@ class CandidateBundleBuilder:
             if action_identity is not None:
                 metadata["action_identity"] = action_identity
 
-            cache_key: tuple[object, ...] | None = None
-            if self.max_cached_drafts > 0:
-                try:
-                    args_key = json_dumps_bytes(call.arguments, sort_keys=True)
-                    cache_key = (format_name, resolved_boundary, max_draft_tokens, resolution is not None, name, args_key)
-                except (TypeError, ValueError):
-                    pass
-            cached = self._draft_cache.get(cache_key) if cache_key is not None else None
-            if cached is not None:
-                text, token_ids, cached_boundary = cached
-                draft = DraftRequest(
-                    request_id=request_id, text=text, token_ids=token_ids, boundary=cached_boundary,
-                    prompt_token_count=prompt_token_count, tool_calls=(call,), metadata=metadata,
-                )
-            else:
-                draft = await builder.build_for_request(
-                    (call,), request_id=request_id, prompt_token_count=prompt_token_count, metadata=metadata
-                )
-                if resolved_boundary is not None and draft.boundary and draft.boundary.token_ids and len(self._boundary_cache) < MAX_CACHED_BOUNDARIES:
-                    self._boundary_cache[resolved_boundary] = draft.boundary.token_ids
-                if cache_key is not None:
-                    _lru_put(self._draft_cache, cache_key, (draft.text, draft.token_ids, draft.boundary), self.max_cached_drafts)
+            draft = await builder.build_for_request(
+                (call,), request_id=request_id, prompt_token_count=prompt_token_count, metadata=metadata
+            )
             drafts.append(draft)
         return DraftBundle(
             request_id=request_id, drafts=tuple(drafts),
@@ -367,6 +348,7 @@ class SnapshotForkRunner:
     token_decoder: Any = None
     max_cached_bases: int = 256
     prewarm_wait_s: float = 0.0
+    draft_cache: DraftBuildCache | None = None
     _actors: dict[str, _ActorCacheEntry] = field(default_factory=dict, init=False, repr=False)
     _token_seq_cache: dict[str, tuple[int, ...]] = field(default_factory=dict, init=False, repr=False)
     _token_text_cache: dict[int, str] = field(default_factory=dict, init=False, repr=False)
@@ -825,6 +807,8 @@ class SnapshotForkRunner:
                     tokenizer=self._cached_tokenize,
                     boundary_resolver=lambda _: DraftBoundary(text=boundary_text, token_ids=draft_boundary_ids),
                     max_draft_tokens=effective_max_draft_tokens,
+                    build_cache=self.draft_cache,
+                    cache_scope=(format_name, boundary_text, resolution is not None),
                 )
             return draft_builder
 
@@ -1490,22 +1474,44 @@ class SelfSpeculationControlPlane:
         self.feedback = feedback
         self.candidate_builder = candidate_builder
         self.fork_runner = fork_runner
+        if (
+            fork_runner is not None
+            and fork_runner.draft_cache is None
+            and hasattr(candidate_builder, "draft_cache")
+        ):
+            fork_runner.draft_cache = candidate_builder.draft_cache
         self._states: dict[str, _ControlState] = {}
         self._states_lock = asyncio.Lock()
         self._closed_requests: dict[str, None] = {}
         self._max_closed_requests = max_closed_requests
         self._actor_thinking_kwargs: dict[str, dict[str, Any]] = {}
         self._actor_thinking_kw_bytes: dict[str, bytes] = {}
-        self._actor_req_prefix_sig: dict[str, tuple[str, bytes]] = {}
+        self._actor_req_prefix_key: dict[str, tuple[str, bytes, bytes]] = {}
         self._actor_req_root: dict[str, tuple[str, bytes]] = {}
-        self._actor_sig_prefill: dict[tuple[str, bytes], asyncio.Event] = {}
+        self._actor_sig_prefill: dict[tuple[str, bytes, bytes], asyncio.Event] = {}
         self._actor_id_prefill: dict[str, asyncio.Event] = {}
-        self._warmed_prefix_sigs: dict[tuple[str, bytes], None] = {}
+        self._warmed_prefix_keys: dict[tuple[str, bytes, bytes], None] = {}
         self._warmed_conversation_roots: dict[tuple[str, bytes], None] = {}
-        self._actor_prompt_id_cache: dict[tuple[str, bytes], tuple[list[int], str]] = {}
-        self._drafter_prefix_id_cache: dict[tuple[str, bytes, bytes], tuple[list[int], str]] = {}
+        self._prefix_id_cache: dict[tuple[str, bytes, bytes], tuple[list[int], str]] = {}
         self._drafter_text_prefix_ring: dict[tuple[str, bytes], list[tuple[str, list[int]]]] = {}
         self._drafter_render_lock = threading.Lock()
+
+    def _prefix_cache_key(
+        self,
+        sig: tuple[str, bytes] | None,
+        *,
+        kw_bytes: bytes | None = None,
+        actor_request_id: str | None = None,
+    ) -> tuple[str, bytes, bytes] | None:
+        if sig is None:
+            return None
+        if kw_bytes is None and actor_request_id:
+            pinned = self._actor_req_prefix_key.get(actor_request_id)
+            if pinned is not None and pinned[0] == sig[0]:
+                kw_bytes = pinned[2]
+        if kw_bytes is None:
+            kw_bytes = self._actor_thinking_kw_bytes.get(sig[0], b"")
+        return (sig[0], sig[1], kw_bytes)
 
     def _open_id(self, request_id: str) -> str | None:
         normalized = str(request_id or "").strip()
@@ -1524,19 +1530,21 @@ class SelfSpeculationControlPlane:
             model = str(provider_payload.get("model") or "").strip()
             if model:
                 kw = _extract_template_kwargs(provider_payload)
+                kw_bytes = json_dumps_bytes(kw, sort_keys=True)
                 self._actor_thinking_kwargs[model] = kw
-                self._actor_thinking_kw_bytes[model] = json_dumps_bytes(kw, sort_keys=True)
+                self._actor_thinking_kw_bytes[model] = kw_bytes
                 if (sig := _chat_prefix_signature(provider_payload)) is not None:
-                    self._actor_req_prefix_sig[n] = sig
+                    prefix_key = (sig[0], sig[1], kw_bytes)
+                    self._actor_req_prefix_key[n] = prefix_key
                     if (root := _conversation_root_key(provider_payload)) is not None:
                         self._actor_req_root[n] = root
-                    if wait_for_prefill and sig not in self._actor_prompt_id_cache and not self.has_warm_conversation_root(provider_payload):
-                        self._actor_sig_prefill.setdefault(sig, asyncio.Event())
-                    while len(self._actor_req_prefix_sig) > MAX_INFLIGHT_ACTOR_REQUESTS:
-                        evicted_req = next(iter(self._actor_req_prefix_sig))
-                        evicted_sig = self._actor_req_prefix_sig.pop(evicted_req)
+                    if wait_for_prefill and prefix_key not in self._prefix_id_cache and not self.has_warm_conversation_root(provider_payload):
+                        self._actor_sig_prefill.setdefault(prefix_key, asyncio.Event())
+                    while len(self._actor_req_prefix_key) > MAX_INFLIGHT_ACTOR_REQUESTS:
+                        evicted_req = next(iter(self._actor_req_prefix_key))
+                        evicted_key = self._actor_req_prefix_key.pop(evicted_req)
                         self._actor_req_root.pop(evicted_req, None)
-                        if (ev := self._actor_sig_prefill.pop(evicted_sig, None)) is not None:
+                        if (ev := self._actor_sig_prefill.pop(evicted_key, None)) is not None:
                             ev.set()
         if not ok or not wait_for_prefill:
             self._signal_actor_id_prefill(n)
@@ -1553,34 +1561,30 @@ class SelfSpeculationControlPlane:
         if not n:
             return False
         ok = bool(self.fork_runner.register_actor_token_ids(n, prompt_token_ids, prompt_text=prompt_text))
-        if ok and (sig := self._actor_req_prefix_sig.get(n)) is not None:
+        if ok and (prefix_key := self._actor_req_prefix_key.get(n)) is not None:
             ids = [int(t) for t in prompt_token_ids]
             text = str(prompt_text or "")
-            _lru_put(self._actor_prompt_id_cache, sig, (ids, text), MAX_CACHED_ACTOR_PROMPTS)
-            if text and ids and (kw_key := self._actor_thinking_kw_bytes.get(sig[0])) is not None:
+            _lru_put(self._prefix_id_cache, prefix_key, (ids, text), MAX_CACHED_ACTOR_PROMPTS)
+            if text and ids:
                 with self._drafter_render_lock:
-                    self._remember_rendered_prefix((sig[0], kw_key), text, ids)
+                    self._remember_rendered_prefix((prefix_key[0], prefix_key[2]), text, ids)
                 if len(ids) > INCREMENTAL_TOKENIZE_BACKOFF_TOKENS and (root := self._actor_req_root.get(n)) is not None:
                     _lru_put(self._warmed_conversation_roots, root, None, MAX_CACHED_ACTOR_PROMPTS)
-            if (ev := self._actor_sig_prefill.pop(sig, None)) is not None:
+            if (ev := self._actor_sig_prefill.pop(prefix_key, None)) is not None:
                 ev.set()
         if ok:
             self._signal_actor_id_prefill(n)
         return ok
 
-    def _mark_prefix_warm(self, sig: tuple[str, bytes]) -> None:
-        _lru_put(self._warmed_prefix_sigs, sig, None, MAX_CACHED_ACTOR_PROMPTS)
+    def _mark_prefix_warm(self, prefix_key: tuple[str, bytes, bytes]) -> None:
+        _lru_put(self._warmed_prefix_keys, prefix_key, None, MAX_CACHED_ACTOR_PROMPTS)
 
     def prefix_signature(self, payload: Mapping[str, Any]) -> tuple[str, bytes] | None:
         return _chat_prefix_signature(payload)
 
     def has_cached_prefix(self, sig: tuple[str, bytes] | None) -> bool:
-        if sig is None:
-            return False
-        if sig in self._actor_prompt_id_cache:
-            return True
-        kw_key = self._actor_thinking_kw_bytes.get(sig[0])
-        return kw_key is not None and (sig[0], sig[1], kw_key) in self._drafter_prefix_id_cache
+        key = self._prefix_cache_key(sig)
+        return key is not None and key in self._prefix_id_cache
 
     def has_warm_conversation_root(self, payload: Mapping[str, Any]) -> bool:
         if self.fork_runner is None or self.fork_runner.token_decoder is None:
@@ -1601,9 +1605,12 @@ class SelfSpeculationControlPlane:
         if timeout_s <= 0 or self.fork_runner is None or payload.get("request_id") or not _is_thinking_disabled(payload):
             return noop
         sig = prefix_sig if prefix_sig is not None else _chat_prefix_signature(payload)
-        if sig is None or sig in self._actor_prompt_id_cache or sig in self._warmed_prefix_sigs:
+        if sig is None:
             return noop
         actor_id = str(actor_request_id or "").strip() or None
+        prefix_key = self._prefix_cache_key(sig, actor_request_id=actor_id)
+        if prefix_key is None or prefix_key in self._prefix_id_cache or prefix_key in self._warmed_prefix_keys:
+            return noop
         if actor_id is not None and actor_id not in self._closed_requests and not self.has_warm_conversation_root(payload):
             actor_entry = self.fork_runner._actors.get(actor_id)
             if actor_entry is None or not actor_entry.prefill_ready:
@@ -1618,9 +1625,10 @@ class SelfSpeculationControlPlane:
                 except asyncio.TimeoutError:
                     if self._actor_id_prefill.get(actor_id) is id_ev and not id_ev.is_set():
                         self._signal_actor_id_prefill(actor_id)
-                if sig in self._actor_prompt_id_cache or sig in self._warmed_prefix_sigs:
+                prefix_key = self._prefix_cache_key(sig, actor_request_id=actor_id)
+                if prefix_key is None or prefix_key in self._prefix_id_cache or prefix_key in self._warmed_prefix_keys:
                     return noop
-        ev = self._actor_sig_prefill.get(sig)
+        ev = self._actor_sig_prefill.get(prefix_key)
         if ev is not None and not ev.is_set():
             try:
                 await asyncio.wait_for(ev.wait(), timeout=timeout_s)
@@ -1628,7 +1636,7 @@ class SelfSpeculationControlPlane:
                 pass
             return noop
         leader = asyncio.Event()
-        self._actor_sig_prefill[sig] = leader
+        self._actor_sig_prefill[prefix_key] = leader
         released = False
 
         def release(warmed: bool = False) -> None:
@@ -1637,9 +1645,9 @@ class SelfSpeculationControlPlane:
                 return
             released = True
             if warmed:
-                self._mark_prefix_warm(sig)
-            if self._actor_sig_prefill.get(sig) is leader:
-                del self._actor_sig_prefill[sig]
+                self._mark_prefix_warm(prefix_key)
+            if self._actor_sig_prefill.get(prefix_key) is leader:
+                del self._actor_sig_prefill[prefix_key]
             leader.set()
 
         return release
@@ -1774,12 +1782,12 @@ class SelfSpeculationControlPlane:
             return None
         force_call = tool_choice == "required"
         sig = prefix_sig if prefix_sig is not None else _chat_prefix_signature(payload)
-        cached = self._actor_prompt_id_cache.get(sig) if sig is not None else None
         kw_key = self._actor_thinking_kw_bytes.get(model)
         if kw_key is None:
             kw_key = json_dumps_bytes(actor_kw, sort_keys=True)
             self._actor_thinking_kw_bytes[model] = kw_key
-        drafter_cache_key = (sig[0], sig[1], kw_key) if sig is not None else None
+        prefix_key = (sig[0], sig[1], kw_key) if sig is not None else None
+        cached = self._prefix_id_cache.get(prefix_key) if prefix_key is not None else None
         token_cache = self.fork_runner._token_seq_cache
 
         def _cached_suffix_ids(text: str) -> list[int]:
@@ -1792,12 +1800,10 @@ class SelfSpeculationControlPlane:
                     token_cache[text] = hit
             return list(hit)
 
-        if cached is None and drafter_cache_key is not None:
-            cached = self._drafter_prefix_id_cache.get(drafter_cache_key)
         if cached is None:
             with self._drafter_render_lock:
-                if drafter_cache_key is not None:
-                    cached = self._drafter_prefix_id_cache.get(drafter_cache_key)
+                if prefix_key is not None:
+                    cached = self._prefix_id_cache.get(prefix_key)
                 if cached is None:
                     rendered = str(render_prompt(messages, tools, actor_kw))
                     cont = self.fork_runner.continuation_planner.plan(
@@ -1806,9 +1812,9 @@ class SelfSpeculationControlPlane:
                     suffix_text = cont.forced_suffix if force_call else cont.forced_suffix[: len(cont.forced_suffix) - len(cont.decoder_prefix)]
                     rendered_ids = self._encode_rendered_incremental((model, kw_key), rendered, encode_tokens)
                     suffix_ids = _cached_suffix_ids(suffix_text)
-                    if drafter_cache_key is not None and rendered_ids:
+                    if prefix_key is not None and rendered_ids:
                         tail = rendered[-min(len(rendered), ACTOR_PROMPT_TAIL_CHARS) :]
-                        _lru_put(self._drafter_prefix_id_cache, drafter_cache_key, (rendered_ids, tail), MAX_CACHED_ACTOR_PROMPTS)
+                        _lru_put(self._prefix_id_cache, prefix_key, (rendered_ids, tail), MAX_CACHED_ACTOR_PROMPTS)
                     prompt_field: Any = [*rendered_ids, *suffix_ids] if rendered_ids else rendered + suffix_text
                     cache_mode = "actor_template"
         if cached is not None:
@@ -1877,8 +1883,8 @@ class SelfSpeculationControlPlane:
         if self.fork_runner is not None and (normalized := str(request_id or "").strip()):
             self.fork_runner.mark_actor_stream_ended(normalized)
             self._signal_actor_id_prefill(normalized)
-            if (sig := self._actor_req_prefix_sig.get(normalized)) is not None:
-                if (ev := self._actor_sig_prefill.pop(sig, None)) is not None:
+            if (prefix_key := self._actor_req_prefix_key.get(normalized)) is not None:
+                if (ev := self._actor_sig_prefill.pop(prefix_key, None)) is not None:
                     ev.set()
 
     def _enqueue_feedback_locked(
@@ -2268,8 +2274,8 @@ class SelfSpeculationControlPlane:
             self.fork_runner.evict_cached_base(request_id)
         self._signal_actor_id_prefill(request_id)
         self._actor_req_root.pop(request_id, None)
-        if (sig := self._actor_req_prefix_sig.pop(request_id, None)) is not None:
-            if (ev := self._actor_sig_prefill.pop(sig, None)) is not None:
+        if (prefix_key := self._actor_req_prefix_key.pop(request_id, None)) is not None:
+            if (ev := self._actor_sig_prefill.pop(prefix_key, None)) is not None:
                 ev.set()
         return await self.feedback.clear(request_id)
 
@@ -2677,8 +2683,9 @@ def _payload_request_id(payload: Mapping[str, Any]) -> str:
 def _draft_identity(draft: DraftRequest) -> tuple[object, ...]:
     b = draft.boundary
     return (
-        ("text", draft.text) if draft.text else ("tokens", draft.token_ids),
-        ("text", b.text) if (b is not None and b.text) else ("tokens", b.token_ids if b is not None else ()),
+        ("tokens", draft.token_ids) if draft.token_ids else ("text", draft.text),
+        ("tokens", b.token_ids) if (b is not None and b.token_ids) else ("text", b.text if b is not None else ""),
+        draft.prompt_token_count,
     )
 
 

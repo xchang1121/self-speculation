@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Mapping, Protocol, runtime_checkable
 
@@ -246,12 +247,49 @@ class DraftBuilder(Protocol):
 
 
 @dataclass(slots=True)
+class DraftBuildCache:
+    """Shared deterministic cache for formatted and tokenized tool-call drafts across producers."""
+
+    max_entries: int = 512
+    max_boundaries: int = 64
+    _drafts: dict[tuple[object, ...], tuple[str, tuple[int, ...], DraftBoundary | None]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _boundaries: dict[str, tuple[int, ...]] = field(default_factory=dict, init=False, repr=False)
+
+    def get_draft(self, key: tuple[object, ...]) -> tuple[str, tuple[int, ...], DraftBoundary | None] | None:
+        hit = self._drafts.pop(key, None)
+        if hit is not None:
+            self._drafts[key] = hit
+        return hit
+
+    def put_draft(
+        self, key: tuple[object, ...], value: tuple[str, tuple[int, ...], DraftBoundary | None]
+    ) -> None:
+        if self.max_entries <= 0:
+            return
+        self._drafts.pop(key, None)
+        self._drafts[key] = value
+        while len(self._drafts) > self.max_entries:
+            self._drafts.pop(next(iter(self._drafts)))
+
+    def get_boundary(self, text: str) -> tuple[int, ...] | None:
+        return self._boundaries.get(text)
+
+    def put_boundary(self, text: str, token_ids: tuple[int, ...]) -> None:
+        if token_ids and len(self._boundaries) < self.max_boundaries:
+            self._boundaries[text] = token_ids
+
+
+@dataclass(slots=True)
 class ToolCallDraftBuilder:
     formatter: DraftFormatter
     tokenizer: DraftTokenizer | None = None
     boundary_resolver: BoundaryResolver | None = None
     prompt_length_resolver: PromptLengthResolver | None = None
     max_draft_tokens: int | None = None
+    build_cache: DraftBuildCache | None = None
+    cache_scope: tuple[object, ...] = ()
 
     def __post_init__(self) -> None:
         if self.max_draft_tokens is not None and self.max_draft_tokens <= 0:
@@ -272,6 +310,23 @@ class ToolCallDraftBuilder:
             metadata={"fork_request_id": fork_request.request_id, "formats": tuple(c.format for c in tool_calls)},
         )
 
+    def _cache_key(self, tool_calls: tuple[ToolCall, ...]) -> tuple[object, ...] | None:
+        if self.build_cache is None or self.build_cache.max_entries <= 0:
+            return None
+        try:
+            call_key = tuple(
+                (
+                    c.name,
+                    json.dumps(c.arguments, sort_keys=True, ensure_ascii=False, separators=(",", ":")),
+                    c.format,
+                    c.index,
+                )
+                for c in tool_calls
+            )
+        except (TypeError, ValueError):
+            return None
+        return (*self.cache_scope, self.max_draft_tokens, self.tokenizer is not None, call_key)
+
     async def build_for_request(
         self,
         tool_calls: tuple[ToolCall, ...],
@@ -283,6 +338,15 @@ class ToolCallDraftBuilder:
         """Build a concrete-action draft without requiring a fork request."""
         if not tool_calls:
             raise ValueError("cannot build a draft without tool calls")
+        cache_key = self._cache_key(tool_calls)
+        cached = self.build_cache.get_draft(cache_key) if (cache_key is not None and self.build_cache is not None) else None
+        if cached is not None:
+            text, token_ids, boundary = cached
+            return DraftRequest(
+                request_id=request_id, text=text, token_ids=token_ids, boundary=boundary,
+                prompt_token_count=prompt_token_count, tool_calls=tool_calls,
+                metadata={"formats": tuple(c.format for c in tool_calls), **dict(metadata or {})},
+            )
         text = await _resolve(self.formatter(tool_calls))
         if not isinstance(text, str) or not text:
             raise TypeError("draft formatter must return a non-empty string")
@@ -293,10 +357,18 @@ class ToolCallDraftBuilder:
                 token_ids = token_ids[: self.max_draft_tokens]
         boundary = self.boundary_resolver(tool_calls) if self.boundary_resolver is not None else None
         if boundary is not None and boundary.text and not boundary.token_ids and self.tokenizer is not None:
-            encoded_boundary = tuple(int(item) for item in await _resolve(self.tokenizer(boundary.text)))
+            encoded_boundary = (
+                self.build_cache.get_boundary(boundary.text) if self.build_cache is not None else None
+            )
             if not encoded_boundary:
-                raise ValueError("draft boundary tokenized to an empty sequence")
+                encoded_boundary = tuple(int(item) for item in await _resolve(self.tokenizer(boundary.text)))
+                if not encoded_boundary:
+                    raise ValueError("draft boundary tokenized to an empty sequence")
+                if self.build_cache is not None:
+                    self.build_cache.put_boundary(boundary.text, encoded_boundary)
             boundary = DraftBoundary(text=boundary.text, token_ids=encoded_boundary)
+        if cache_key is not None and self.build_cache is not None:
+            self.build_cache.put_draft(cache_key, (text, token_ids, boundary))
         return DraftRequest(
             request_id=request_id, text=text, token_ids=token_ids, boundary=boundary,
             prompt_token_count=prompt_token_count, tool_calls=tool_calls,
