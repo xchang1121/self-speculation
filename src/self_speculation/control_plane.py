@@ -1407,6 +1407,7 @@ class SelfSpeculationControlPlane:
         self._closed_requests: dict[str, None] = {}
         self._max_closed_requests = max_closed_requests
         self._actor_thinking_kwargs: dict[str, dict[str, Any]] = {}
+        self._actor_thinking_kw_bytes: dict[str, bytes] = {}
         self._actor_req_prefix_sig: dict[str, tuple[str, bytes]] = {}
         self._actor_req_root: dict[str, tuple[str, bytes]] = {}
         self._actor_sig_prefill: dict[tuple[str, bytes], asyncio.Event] = {}
@@ -1434,7 +1435,9 @@ class SelfSpeculationControlPlane:
         if ok and isinstance(provider_payload, Mapping) and _is_thinking_enabled(provider_payload):
             model = str(provider_payload.get("model") or "").strip()
             if model:
-                self._actor_thinking_kwargs[model] = _extract_template_kwargs(provider_payload)
+                kw = _extract_template_kwargs(provider_payload)
+                self._actor_thinking_kwargs[model] = kw
+                self._actor_thinking_kw_bytes[model] = json_dumps_bytes(kw, sort_keys=True)
                 if (sig := _chat_prefix_signature(provider_payload)) is not None:
                     self._actor_req_prefix_sig[n] = sig
                     if (root := _conversation_root_key(provider_payload)) is not None:
@@ -1469,9 +1472,9 @@ class SelfSpeculationControlPlane:
             self._actor_prompt_id_cache[sig] = (ids, text)
             while len(self._actor_prompt_id_cache) > MAX_CACHED_ACTOR_PROMPTS:
                 del self._actor_prompt_id_cache[next(iter(self._actor_prompt_id_cache))]
-            if text and ids and (actor_kw := self._actor_thinking_kwargs.get(sig[0])) is not None:
+            if text and ids and (kw_key := self._actor_thinking_kw_bytes.get(sig[0])) is not None:
                 with self._drafter_render_lock:
-                    self._remember_rendered_prefix((sig[0], json_dumps_bytes(actor_kw, sort_keys=True)), text, ids)
+                    self._remember_rendered_prefix((sig[0], kw_key), text, ids)
                 if len(ids) > INCREMENTAL_TOKENIZE_BACKOFF_TOKENS and (root := self._actor_req_root.get(n)) is not None:
                     self._warmed_conversation_roots.pop(root, None)
                     self._warmed_conversation_roots[root] = None
@@ -1493,7 +1496,12 @@ class SelfSpeculationControlPlane:
         return _chat_prefix_signature(payload)
 
     def has_cached_prefix(self, sig: tuple[str, bytes] | None) -> bool:
-        return sig is not None and sig in self._actor_prompt_id_cache
+        if sig is None:
+            return False
+        if sig in self._actor_prompt_id_cache:
+            return True
+        kw_key = self._actor_thinking_kw_bytes.get(sig[0])
+        return kw_key is not None and (sig[0], sig[1], kw_key) in self._drafter_prefix_id_cache
 
     def has_warm_conversation_root(self, payload: Mapping[str, Any]) -> bool:
         if self.fork_runner is None or self.fork_runner.token_decoder is None:
@@ -1688,7 +1696,10 @@ class SelfSpeculationControlPlane:
         force_call = tool_choice == "required"
         sig = prefix_sig if prefix_sig is not None else _chat_prefix_signature(payload)
         cached = self._actor_prompt_id_cache.get(sig) if sig is not None else None
-        kw_key = json_dumps_bytes(actor_kw, sort_keys=True)
+        kw_key = self._actor_thinking_kw_bytes.get(model)
+        if kw_key is None:
+            kw_key = json_dumps_bytes(actor_kw, sort_keys=True)
+            self._actor_thinking_kw_bytes[model] = kw_key
         drafter_cache_key = (sig[0], sig[1], kw_key) if sig is not None else None
         token_cache = self.fork_runner._token_seq_cache
 

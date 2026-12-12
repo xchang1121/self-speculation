@@ -509,6 +509,16 @@ class GatewayTest(unittest.TestCase):
                 await r_follow.aclose()
             self.assertEqual(sum(1 for e in events if e.get("event") == "drafter_kv_shared" and e.get("branch_mode") == "primary"), 1)
             self.assertTrue(any(e.get("event") == "drafter_kv_shared" and e.get("branch_mode") == "skipped_exhausted" for e in events))
+            # Cached drafter continuation prefixes are detected synchronously without a threadpool hop.
+            peer_payload = {
+                "model": "Qwen/Qwen3.5-35B-A3B", "stream": True,
+                "messages": [{"role": "user", "content": "branch-test"}, {"role": "assistant", "content": "ok"}],
+                "tools": tools, "tool_choice": "required", "chat_template_kwargs": {"enable_thinking": False},
+            }
+            peer_sig = _cp.prefix_signature(peer_payload)
+            self.assertFalse(_cp.has_cached_prefix(peer_sig))
+            _cp.plan_kv_shared_chat_request(peer_payload, render_prompt=lambda m, t, kw: "peer-prompt", encode_tokens=lambda s: [ord(c) for c in s], prefix_sig=peer_sig)
+            self.assertTrue(_cp.has_cached_prefix(peer_sig))
 
         asyncio.run(_run())
 
