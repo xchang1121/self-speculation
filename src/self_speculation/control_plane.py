@@ -2615,30 +2615,40 @@ def install_self_speculation_routes(
                     )
 
                 while True:
-                    active_close, _, _ = runner.actor_reasoning_boundary_state(
+                    active_close, _, outside_before = runner.actor_reasoning_boundary_state(
                         req_id, envelope_seqs, boundary_seqs
                     )
+                    if outside_before:
+                        break
                     if active_close is not None:
                         wake_seqs: tuple[tuple[int, ...], ...] = (active_close,)
-                    elif not woke_on_close and attempt == 1:
+                        wait_min_len: int | None = last_len
+                    elif woke_on_close:
+                        wake_seqs = (*boundary_seqs, *open_seqs)
+                        wait_min_len = None
+                    elif attempt == 1:
                         wake_seqs = (*boundary_seqs, *close_seqs)
+                        wait_min_len = last_len
                     else:
-                        wake_seqs = (*boundary_seqs, *(() if woke_on_close else open_seqs))
+                        wake_seqs = (*boundary_seqs, *open_seqs)
+                        wait_min_len = last_len
                     cur_len = await runner.wait_for_actor_tokens(
                         req_id,
-                        last_len,
+                        wait_min_len,
                         wait_s if attempt == 1 else None,
                         wake_on_sequences=wake_seqs,
                         wake_from=checked_from,
                     )
                     if cur_len is None:
                         break
-                    _, saw_close, outside_boundary = runner.actor_reasoning_boundary_state(
+                    active_after, saw_close, outside_boundary = runner.actor_reasoning_boundary_state(
                         req_id, envelope_seqs, boundary_seqs
                     )
                     if outside_boundary:
                         break
-                    if saw_close:
+                    if active_after is not None:
+                        woke_on_close = False
+                    elif saw_close:
                         woke_on_close = True
                     checked_from = cur_len
                     step_payload = {**payload, "snapshot": {**base_snap, "attempt": attempt}}
