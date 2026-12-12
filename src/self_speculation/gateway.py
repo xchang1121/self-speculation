@@ -637,14 +637,19 @@ def create_gateway_app(
                                 comp_body["stop_token_ids"] = [close_ids[0]]
                         branch_seed_text = tokenizer.decode(list(prefix_toks), skip_special_tokens=False)
                         branch_mode = f"branch_{b_idx}"
-                    elif existing_group.primary_done and not existing_group.branches and not existing_group.failed:
+                    elif (
+                        existing_group.primary_done
+                        and not existing_group.failed
+                        and (not existing_group.branches or float(comp_body.get("temperature") or 0.0) == 0.0)
+                    ):
+                        skip_mode = "skipped_empty" if not existing_group.branches else "skipped_exhausted"
                         async def empty_branch_stream():
                             chat_id = f"chatcmpl-kv-{uuid.uuid4().hex[:CHAT_COMPLETION_ID_HEX_LENGTH]}"
                             yield _sse_frame(chat_id, int(time.time()), kv_plan["model"], [{"index": 0, "delta": {}, "finish_reason": "stop"}])
                             yield b"data: [DONE]\n\n"
                             emit({
                                 "event": "drafter_kv_shared", "cache_mode": kv_plan["cache_mode"],
-                                "branch_mode": "skipped_empty",
+                                "branch_mode": skip_mode,
                                 "ttft_ms": None,
                                 "total_ms": round((time.perf_counter() - t_start) * 1000, 2), "calls": 0,
                                 "early_stop": True, "single_call": True,

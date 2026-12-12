@@ -490,8 +490,10 @@ class GatewayTest(unittest.TestCase):
 
             # Requests whose JSON messages differ (e.g. stripped reasoning_content / tool_call_id)
             # but render to the same token prompt reuse the cached branch group and advance to next branches.
+            # When all logprob branches are exhausted, greedy follow-ups skip without re-decoding primary.
             r_follow = await httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test").__aenter__()
             try:
+                before_comp_calls = len(upstream_prompts)
                 resp_next = await r_follow.post(
                     "/v1/chat/completions",
                     json={
@@ -502,9 +504,11 @@ class GatewayTest(unittest.TestCase):
                     },
                 )
                 self.assertEqual(resp_next.status_code, 200)
+                self.assertEqual(len(upstream_prompts), before_comp_calls)
             finally:
                 await r_follow.aclose()
             self.assertEqual(sum(1 for e in events if e.get("event") == "drafter_kv_shared" and e.get("branch_mode") == "primary"), 1)
+            self.assertTrue(any(e.get("event") == "drafter_kv_shared" and e.get("branch_mode") == "skipped_exhausted" for e in events))
 
         asyncio.run(_run())
 
