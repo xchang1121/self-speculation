@@ -344,6 +344,17 @@ def create_gateway_app(
     except ImportError as error:  # pragma: no cover - optional server/http deps
         raise ImportError("gateway requires: pip install 'self-speculation[http,server]'") from error
 
+    class _GuardedStreamingResponse(StreamingResponse):
+        def __init__(self, *args: Any, on_cleanup: Callable[[], Any], **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._on_cleanup = on_cleanup
+
+        async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                await self._on_cleanup()
+
     upstream_base = config.upstream_url.rstrip("/")
     emit = on_event or (lambda _event: None)
     if tokenizer is None:
@@ -440,6 +451,7 @@ def create_gateway_app(
                 *,
                 on_tool_call: Any = None,
                 on_tool_call_event: Any = None,
+                on_secondary_ready: Any = None,
             ):
                 t0 = time.perf_counter()
                 first_call_ms: float | None = None
@@ -473,6 +485,7 @@ def create_gateway_app(
                         on_tool_call_event=(
                             _wrapped_on_call_event if on_tool_call_event is not None else None
                         ),
+                        on_secondary_ready=on_secondary_ready,
                     )
                     cands = (receipt.details.get("bundle") or {}).get("candidates") or ()
                     self_cand = next(
@@ -675,11 +688,11 @@ def create_gateway_app(
                     else:
                         # Release any prefill gate before waiting so siblings can never deadlock on primary.
                         _release_prefill(False)
-                        b_idx = existing_group.next_branch
-                        existing_group.next_branch += 1
+                        b_idx: int | None = None
+                        branch_entry: tuple[tuple[int, ...], str] | None = None
                         deadline = time.perf_counter() + config.fork_timeout_s
                         async with existing_group.changed:
-                            while len(existing_group.branches) <= b_idx and not existing_group.primary_done:
+                            while existing_group.next_branch >= len(existing_group.branches) and not existing_group.primary_done:
                                 remaining = deadline - time.perf_counter()
                                 if remaining <= 0:
                                     break
@@ -687,8 +700,12 @@ def create_gateway_app(
                                     await asyncio.wait_for(existing_group.changed.wait(), timeout=remaining)
                                 except asyncio.TimeoutError:
                                     break
-                        if b_idx < len(existing_group.branches):
-                            prefix_toks, _alt_text = existing_group.branches[b_idx]
+                            if existing_group.next_branch < len(existing_group.branches):
+                                b_idx = existing_group.next_branch
+                                existing_group.next_branch += 1
+                                branch_entry = existing_group.branches[b_idx]
+                        if b_idx is not None and branch_entry is not None:
+                            prefix_toks, _alt_text = branch_entry
                             comp_body["prompt"] = [*existing_group.prompt_ids, *prefix_toks]
                             comp_body["temperature"] = 0.0
                             _apply_close_stop()
@@ -745,11 +762,30 @@ def create_gateway_app(
                     stream_group_key = group_key
                     comp_resp = None
                     primary_group = None
+                    kv_cleaned = False
+
+                    async def _cleanup_kv_resources(warmed: bool = False, fail_primary: bool = True) -> None:
+                        nonlocal kv_cleaned
+                        if kv_cleaned:
+                            return
+                        kv_cleaned = True
+                        if stream_group is not None and fail_primary:
+                            _remove_group_if_same(stream_group_key, stream_group)
+                            stream_group.failed = True
+                            stream_group.primary_done = True
+                            try:
+                                await asyncio.shield(stream_group.fail())
+                            except BaseException:
+                                pass
+                        _release_prefill(warmed)
+                        try:
+                            await asyncio.shield(stream_resp.aclose())
+                        except BaseException:
+                            pass
 
                     async def kv_chat_stream():
                         chat_id = f"chatcmpl-kv-{uuid.uuid4().hex[:CHAT_COMPLETION_ID_HEX_LENGTH]}"
                         created, plan_model = int(time.time()), kv_plan["model"]
-                        decoder = parser_registry.decoder(kv_plan["decoder_name"], initial_text=kv_plan["decoder_prefix"])
                         first_at: float | None = None
                         emitted_calls, sent_role, last_usage, raw_text_parts, buf = 0, False, None, [], b""
                         trailing_after_call = ""
@@ -771,6 +807,7 @@ def create_gateway_app(
                             if stream_group is not None
                             else None
                         )
+                        decoder = parser_registry.decoder(kv_plan["decoder_name"], initial_text=kv_plan["decoder_prefix"])
 
                         async def _emit_certified(certified: Sequence[tuple[int, int, str]]) -> None:
                             nonlocal early_branches
@@ -920,18 +957,15 @@ def create_gateway_app(
                             yield b"data: [DONE]\n\n"
                             stream_completed = True
                         finally:
-                            if stream_group is not None and not primary_delivered and not stream_completed:
+                            fail_primary = stream_group is not None and not primary_delivered and not stream_completed
+                            if fail_primary and stream_group is not None:
                                 _remove_group_if_same(stream_group_key, stream_group)
                                 stream_group.failed = True
                             try:
                                 await asyncio.shield(_publish_branches())
                             except BaseException:
                                 pass
-                            _release_prefill(first_at is not None)
-                            try:
-                                await asyncio.shield(stream_resp.aclose())
-                            except BaseException:
-                                pass
+                            await _cleanup_kv_resources(warmed=first_at is not None, fail_primary=fail_primary)
                             now = time.perf_counter()
                             emit({
                                 "event": "drafter_kv_shared", "cache_mode": kv_plan["cache_mode"],
@@ -944,7 +978,17 @@ def create_gateway_app(
                             })
 
                     owned_by_stream = True
-                    return StreamingResponse(kv_chat_stream(), status_code=200, headers=comp_headers, media_type="text/event-stream")
+                    try:
+                        return _GuardedStreamingResponse(
+                            kv_chat_stream(),
+                            status_code=200,
+                            headers=comp_headers,
+                            media_type="text/event-stream",
+                            on_cleanup=lambda: _cleanup_kv_resources(warmed=False, fail_primary=True),
+                        )
+                    except BaseException:
+                        await _cleanup_kv_resources(warmed=False, fail_primary=True)
+                        raise
                 if primary_group is not None:
                     failed_group = primary_group
                     primary_group = None
@@ -985,11 +1029,24 @@ def create_gateway_app(
         )
         try:
             upstream_resp = await client.send(upstream_req, stream=True)
-        except Exception:
+        except BaseException:
             if is_chat and req_id is not None and is_streaming_chat:
                 control_plane.mark_actor_stream_ended(req_id)
             raise
         resp_headers = {k: v for k, v in upstream_resp.headers.items() if k.lower() not in HOP_BY_HOP_RESPONSE_HEADERS}
+        upstream_cleaned = False
+
+        async def _cleanup_upstream() -> None:
+            nonlocal upstream_cleaned
+            if upstream_cleaned:
+                return
+            upstream_cleaned = True
+            if is_streaming_chat and req_id is not None:
+                control_plane.mark_actor_stream_ended(req_id)
+            try:
+                await asyncio.shield(upstream_resp.aclose())
+            except BaseException:
+                pass
 
         async def body_stream():
             first_chunk_at: float | None = None
@@ -1038,9 +1095,7 @@ def create_gateway_app(
                     if buf:
                         yield buf
             finally:
-                if capture_tokens and req_id is not None:
-                    control_plane.mark_actor_stream_ended(req_id)
-                await upstream_resp.aclose()
+                await _cleanup_upstream()
                 if is_chat:
                     now = time.perf_counter()
                     emit({
@@ -1049,10 +1104,17 @@ def create_gateway_app(
                         "total_ms": round((now - t_start) * 1000, 2), "chunks": chunks,
                     })
 
-        return StreamingResponse(
-            body_stream(), status_code=upstream_resp.status_code,
-            headers=resp_headers, media_type=upstream_resp.headers.get("content-type"),
-        )
+        try:
+            return _GuardedStreamingResponse(
+                body_stream(),
+                status_code=upstream_resp.status_code,
+                headers=resp_headers,
+                media_type=upstream_resp.headers.get("content-type"),
+                on_cleanup=_cleanup_upstream,
+            )
+        except BaseException:
+            await _cleanup_upstream()
+            raise
 
     proxy_openai.__annotations__["request"] = Request
     app.add_api_route(OPENAI_API_PREFIX + "/{path:path}", proxy_openai, methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"])

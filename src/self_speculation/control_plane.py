@@ -64,7 +64,6 @@ INCREMENTAL_TOKENIZE_CHARS_PER_TOKEN_ESTIMATE = 3
 MAX_PREFIX_RING_PER_KEY = 4
 FORK_BRANCH_TOP_LOGPROBS = 5
 FORK_MAX_SECONDARY_BRANCHES = 2
-CONTINUOUS_FORK_STEP_GROWTH_FACTOR = 2
 GREEDY_ALT_MAX_LOGPROB = -math.log(2.0)
 NON_ACTIONABLE_BRANCH_MARKERS = ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>", "</tool_call>", "</function>")
 
@@ -963,13 +962,13 @@ class SnapshotForkRunner:
                 if not branch_decoded:
                     return None
                 branch_calls = _coerce_tool_call_arguments(branch_decoded[:1], actor_request.tools, format_name=format_name)
-                branch_sig = _calls_sig(branch_calls)
-                if branch_sig in emitted_call_sigs:
-                    return None
-                emitted_call_sigs.add(branch_sig)
                 if on_tool_call_event is not None:
                     on_tool_call_event(branch_calls[0], f"b{branch_idx}", 0)
                 elif on_tool_call is not None:
+                    branch_sig = _calls_sig(branch_calls)
+                    if branch_sig in emitted_call_sigs:
+                        return None
+                    emitted_call_sigs.add(branch_sig)
                     on_tool_call(branch_calls[0])
                 return branch_calls, branch_req.request_id
             except (ControlRequestClosedError, asyncio.CancelledError, Exception):
@@ -1105,15 +1104,15 @@ class SnapshotForkRunner:
                     coerced_batch = _coerce_tool_call_arguments(
                         newly_decoded, actor_request.tools, format_name=format_name
                     )
-                    if on_tool_call_event is not None or on_tool_call is not None:
+                    if on_tool_call_event is not None:
                         for offset, coerced in enumerate(coerced_batch):
+                            on_tool_call_event(coerced, "primary", start_pos + offset)
+                    elif on_tool_call is not None:
+                        for coerced in coerced_batch:
                             sig = _calls_sig((coerced,))
                             if sig not in emitted_call_sigs:
                                 emitted_call_sigs.add(sig)
-                                if on_tool_call_event is not None:
-                                    on_tool_call_event(coerced, "primary", start_pos + offset)
-                                elif on_tool_call is not None:
-                                    on_tool_call(coerced)
+                                on_tool_call(coerced)
                     if (
                         on_first_draft is not None
                         and not early_draft_emitted
@@ -1130,6 +1129,8 @@ class SnapshotForkRunner:
                                 "candidate_index": "self",
                                 "sources": ("self-speculation",),
                                 "fork_request_id": fork_request.request_id,
+                                "origin_attempt": probe_attempt,
+                                "branch": "primary",
                                 **({"profile": profile_map} if profile_map is not None else {}),
                             },
                         )
@@ -1172,16 +1173,16 @@ class SnapshotForkRunner:
                     coerced_tail = _coerce_tool_call_arguments(
                         tail_decoded, actor_request.tools, format_name=format_name
                     )
-                    if on_tool_call_event is not None or on_tool_call is not None:
+                    if on_tool_call_event is not None:
                         start_pos = len(decoded) - len(tail_decoded)
                         for offset, coerced in enumerate(coerced_tail):
+                            on_tool_call_event(coerced, "primary", start_pos + offset)
+                    elif on_tool_call is not None:
+                        for coerced in coerced_tail:
                             sig = _calls_sig((coerced,))
                             if sig not in emitted_call_sigs:
                                 emitted_call_sigs.add(sig)
-                                if on_tool_call_event is not None:
-                                    on_tool_call_event(coerced, "primary", start_pos + offset)
-                                elif on_tool_call is not None:
-                                    on_tool_call(coerced)
+                                on_tool_call(coerced)
                     _finalize_secondary_branches(coerced_tail)
         except BaseException:
             await _cancel_secondary_tasks()
@@ -1242,6 +1243,8 @@ class SnapshotForkRunner:
                 "candidate_index": "self",
                 "sources": ("self-speculation",),
                 "fork_request_id": fork_request.request_id,
+                "origin_attempt": probe_attempt,
+                "branch": "primary",
                 **({"profile": profile_map} if profile_map is not None else {}),
                 "fork": fork_meta,
             },
@@ -1258,10 +1261,12 @@ class SnapshotForkRunner:
                             t.cancel()
                     await asyncio.gather(*active_tasks, return_exceptions=True)
                     raise
-                branch_results = [item for item in raw_results if isinstance(item, tuple)]
                 seen_sigs = {raw_sig}
                 drafts: list[DraftRequest] = []
-                for branch_idx, (branch_calls, branch_req_id) in enumerate(branch_results):
+                for branch_idx, item in enumerate(raw_results):
+                    if not isinstance(item, tuple):
+                        continue
+                    branch_calls, branch_req_id = item
                     branch_sig = _calls_sig(branch_calls)
                     if branch_sig in seen_sigs:
                         continue
@@ -1276,6 +1281,8 @@ class SnapshotForkRunner:
                                 "candidate_index": f"self_b{branch_idx}",
                                 "sources": ("self-speculation",),
                                 "fork_request_id": branch_req_id,
+                                "origin_attempt": probe_attempt,
+                                "branch": f"b{branch_idx}",
                                 **({"profile": profile_map} if profile_map is not None else {}),
                             },
                         )
@@ -1435,10 +1442,20 @@ class _ControlState:
     submitted_version: int = 0
     last_submitted_key: tuple[Any, ...] | None = None
     last_submitted_receipt: DraftReceipt | None = None
-    pending_write: tuple[int, DraftBundle, tuple[Any, ...], int, list[asyncio.Future[DraftReceipt]]] | None = None
+    pending_write: (
+        tuple[
+            int,
+            DraftBundle,
+            tuple[Any, ...],
+            bool,
+            int,
+            list[tuple[asyncio.Future[DraftReceipt], frozenset[Any]]],
+        ]
+        | None
+    ) = None
     inflight_write: asyncio.Task[None] | None = None
     inflight_key: tuple[Any, ...] | None = None
-    inflight_waiters: list[asyncio.Future[DraftReceipt]] = field(default_factory=list)
+    inflight_waiters: list[tuple[asyncio.Future[DraftReceipt], frozenset[Any]]] = field(default_factory=list)
     latest_fork_attempt: int = 0
     latest_secondary_attempt: int = 0
 
@@ -1872,9 +1889,13 @@ class SelfSpeculationControlPlane:
         wait_for_active: bool,
         wait: bool,
         fallback_tokens: int = 0,
+        required_keys: frozenset[Any] = frozenset(),
     ) -> tuple[DraftReceipt | None, asyncio.Future[DraftReceipt] | None]:
-        combined = self._combined(request_id, state, wait_for_active=wait_for_active)
+        prev_pending = state.pending_write
+        merged_wait_for_active = (prev_pending[3] if prev_pending is not None else False) or wait_for_active
+        combined = self._combined(request_id, state, wait_for_active=merged_wait_for_active)
         reg_key = _bundle_registration_key(combined)
+        actual_ids = frozenset(_draft_identity(d) for d in combined.drafts)
         if (
             state.last_submitted_key == reg_key
             and state.last_submitted_receipt is not None
@@ -1899,20 +1920,62 @@ class SelfSpeculationControlPlane:
         if state.inflight_write is not None and state.pending_write is None and state.inflight_key == reg_key:
             if wait:
                 fut: asyncio.Future[DraftReceipt] = asyncio.get_running_loop().create_future()
-                state.inflight_waiters.append(fut)
+                state.inflight_waiters.append((fut, required_keys))
                 return None, fut
             return async_receipt, None
-        waiters = list(state.pending_write[4]) if state.pending_write is not None else []
+        waiters: list[tuple[asyncio.Future[DraftReceipt], frozenset[Any]]] = []
+        if prev_pending is not None:
+            for prev_fut, prev_req in prev_pending[5]:
+                if prev_fut.done():
+                    continue
+                if prev_req.issubset(actual_ids):
+                    waiters.append((prev_fut, prev_req))
+                else:
+                    prev_fut.set_result(
+                        DraftReceipt(
+                            request_id=request_id,
+                            registered=False,
+                            draft_token_count=0,
+                            details={"superseded": True},
+                        )
+                    )
         fut_out: asyncio.Future[DraftReceipt] | None = None
         if wait:
             fut_out = asyncio.get_running_loop().create_future()
-            waiters.append(fut_out)
-        state.pending_write = (state.state_version, combined, reg_key, fallback_tokens, waiters)
+            waiters.append((fut_out, required_keys))
+        state.pending_write = (
+            state.state_version,
+            combined,
+            reg_key,
+            merged_wait_for_active,
+            fallback_tokens,
+            waiters,
+        )
         if state.inflight_write is None:
             state.inflight_write = asyncio.create_task(self._drain_feedback(request_id, state))
         return async_receipt, fut_out
 
     async def _drain_feedback(self, request_id: str, state: _ControlState) -> None:
+        def _resolve_waiters(
+            waiters: list[tuple[asyncio.Future[DraftReceipt], frozenset[Any]]],
+            observed: DraftReceipt,
+            actual_keys: frozenset[Any],
+        ) -> None:
+            for w, req_keys in waiters:
+                if w.done():
+                    continue
+                if req_keys.issubset(actual_keys):
+                    w.set_result(observed)
+                else:
+                    w.set_result(
+                        DraftReceipt(
+                            request_id=request_id,
+                            registered=False,
+                            draft_token_count=0,
+                            details={"superseded": True},
+                        )
+                    )
+
         try:
             while True:
                 async with state.lock:
@@ -1921,7 +1984,7 @@ class SelfSpeculationControlPlane:
                             closed_err = ControlRequestClosedError(
                                 f"self-speculation request {request_id!r} is already cleared"
                             )
-                            for w in state.pending_write[4]:
+                            for w, _ in state.pending_write[5]:
                                 if not w.done():
                                     w.set_exception(closed_err)
                             state.pending_write = None
@@ -1932,17 +1995,16 @@ class SelfSpeculationControlPlane:
                         state.inflight_key = None
                         state.inflight_write = None
                         return
-                    version, combined, reg_key, fallback_tokens, waiters = state.pending_write
+                    version, combined, reg_key, _wait_for_active, fallback_tokens, waiters = state.pending_write
                     state.pending_write = None
+                    actual_ids = frozenset(_draft_identity(d) for d in combined.drafts)
                     if (
                         state.last_submitted_key == reg_key
                         and state.last_submitted_receipt is not None
                         and state.last_submitted_receipt.registered
                     ):
                         cached = _receipt_with_bundle_observation(state.last_submitted_receipt, combined)
-                        for w in waiters:
-                            if not w.done():
-                                w.set_result(cached)
+                        _resolve_waiters(waiters, cached, actual_ids)
                         continue
                     state.inflight_key = reg_key
                     state.inflight_waiters = waiters
@@ -1968,7 +2030,7 @@ class SelfSpeculationControlPlane:
                     state.inflight_waiters = []
                     state.inflight_key = None
                     if err is not None:
-                        for w in done_waiters:
+                        for w, _ in done_waiters:
                             if not w.done():
                                 w.set_exception(err)
                         if isinstance(err, asyncio.CancelledError):
@@ -1986,9 +2048,7 @@ class SelfSpeculationControlPlane:
                             state.last_submitted_key = reg_key
                             state.last_submitted_receipt = receipt
                         observed = _receipt_with_bundle_observation(receipt, combined)
-                        for w in done_waiters:
-                            if not w.done():
-                                w.set_result(observed)
+                        _resolve_waiters(done_waiters, observed, actual_ids)
         finally:
             if state.inflight_write is asyncio.current_task():
                 state.inflight_write = None
@@ -1997,7 +2057,7 @@ class SelfSpeculationControlPlane:
                 closed_err = ControlRequestClosedError(
                     f"self-speculation request {request_id!r} is already cleared"
                 )
-                for w in state.inflight_waiters:
+                for w, _ in state.inflight_waiters:
                     if not w.done():
                         w.set_exception(closed_err)
                 state.inflight_waiters = []
@@ -2011,7 +2071,11 @@ class SelfSpeculationControlPlane:
             state.external = bundle
             state.state_version += 1
             receipt, waiter = self._enqueue_feedback_locked(
-                bundle.request_id, state, wait_for_active=True, wait=True
+                bundle.request_id,
+                state,
+                wait_for_active=True,
+                wait=True,
+                required_keys=frozenset(_draft_identity(d) for d in bundle.drafts),
             )
         if waiter is not None:
             return await waiter
@@ -2024,6 +2088,7 @@ class SelfSpeculationControlPlane:
         *,
         on_tool_call: Callable[[ToolCall], None] | None = None,
         on_tool_call_event: Callable[[ToolCall, str, int], None] | None = None,
+        on_secondary_ready: Callable[[int, tuple[DraftRequest, ...]], None] | None = None,
     ) -> DraftReceipt:
         if self.fork_runner is None:
             raise RuntimeError("sidecar fork runner is not configured")
@@ -2105,7 +2170,7 @@ class SelfSpeculationControlPlane:
                 active_sec = [task for task in state.secondary_tasks if not task.done()]
                 _cancel_tasks(active_sec[: max(0, len(active_sec) - (FORK_MAX_SECONDARY_BRANCHES - 1))])
                 for sec_task in deferred_secondary:
-                    self._schedule_secondary_drafts(request_id, state, sec_task, attempt)
+                    self._schedule_secondary_drafts(request_id, state, sec_task, attempt, on_secondary_ready)
             state.state_version += 1
             receipt, waiter = self._enqueue_feedback_locked(
                 draft.request_id,
@@ -2113,6 +2178,7 @@ class SelfSpeculationControlPlane:
                 wait_for_active=False,
                 wait=not async_feedback,
                 fallback_tokens=len(draft.token_ids),
+                required_keys=frozenset((_draft_identity(draft),)),
             )
         if waiter is not None:
             return await waiter
@@ -2138,7 +2204,12 @@ class SelfSpeculationControlPlane:
         self._track_task(state.secondary_tasks, _apply())
 
     def _schedule_secondary_drafts(
-        self, request_id: str, state: _ControlState, sec_task: asyncio.Task[tuple[DraftRequest, ...]], attempt: int
+        self,
+        request_id: str,
+        state: _ControlState,
+        sec_task: asyncio.Task[tuple[DraftRequest, ...]],
+        attempt: int,
+        on_secondary_ready: Callable[[int, tuple[DraftRequest, ...]], None] | None = None,
     ) -> None:
         async def _apply() -> None:
             try:
@@ -2150,6 +2221,7 @@ class SelfSpeculationControlPlane:
                 return
             if not sec_drafts:
                 return
+            notify = False
             async with state.lock:
                 if state.closed or self._states.get(request_id) is not state or attempt < state.latest_secondary_attempt:
                     return
@@ -2157,6 +2229,9 @@ class SelfSpeculationControlPlane:
                 state.self_secondary_drafts = sec_drafts
                 state.state_version += 1
                 self._enqueue_feedback_locked(request_id, state, wait_for_active=False, wait=False)
+                notify = on_secondary_ready is not None and attempt >= state.latest_fork_attempt
+            if notify and on_secondary_ready is not None:
+                on_secondary_ready(attempt, sec_drafts)
 
         self._track_task(state.secondary_tasks, _apply())
 
@@ -2180,7 +2255,7 @@ class SelfSpeculationControlPlane:
                     closed_err = ControlRequestClosedError(
                         f"self-speculation request {request_id!r} is already cleared"
                     )
-                    for w in state.pending_write[4]:
+                    for w, _ in state.pending_write[5]:
                         if not w.done():
                             w.set_exception(closed_err)
                     state.pending_write = None
@@ -2382,8 +2457,28 @@ def install_self_speculation_routes(
                 woke_on_close = False
                 checked_from = 0
                 last_len = 0
-                prev_step = 1
                 last_receipt: DraftReceipt | None = None
+
+                def _emit_secondary_ready(sec_attempt: int, sec_drafts: tuple[DraftRequest, ...]) -> None:
+                    if stream_closed or not sec_drafts:
+                        return
+                    branch_receipt = _receipt_with_bundle_observation(
+                        DraftReceipt(
+                            request_id=req_id,
+                            registered=False,
+                            draft_token_count=max((len(d.token_ids) for d in sec_drafts), default=0),
+                            details={"d3_async": True},
+                        ),
+                        DraftBundle(request_id=req_id, drafts=sec_drafts),
+                    )
+                    queue.put_nowait(
+                        json_dumps_bytes({
+                            "event": "branch_done",
+                            "attempt": sec_attempt,
+                            "receipt": _serialize_receipt(branch_receipt),
+                        }) + b"\n"
+                    )
+
                 while True:
                     wake_seqs = (*boundary_seqs, *(() if woke_on_close else close_seqs))
                     cur_len = await runner.wait_for_actor_tokens(
@@ -2406,6 +2501,7 @@ def install_self_speculation_routes(
                         receipt = await control_plane.fork(
                             step_payload,
                             on_tool_call_event=lambda call, br, pos, a=attempt: _emit_call(call, a, br, pos),
+                            on_secondary_ready=_emit_secondary_ready,
                         )
                         last_receipt = receipt
                         for cand in (receipt.details.get("bundle") or {}).get("candidates") or ():
@@ -2425,8 +2521,8 @@ def install_self_speculation_routes(
                     except ValueError:
                         pass
                     after_len = max(cur_len, runner.actor_token_count(req_id) if after_tokens is None else after_tokens)
-                    prev_step = max(prev_step * CONTINUOUS_FORK_STEP_GROWTH_FACTOR, after_len - cur_len, 1)
-                    last_len = after_len + prev_step
+                    step = max(after_len - cur_len, 1)
+                    last_len = after_len + step
                     attempt += 1
                 queue.put_nowait(
                     json_dumps_bytes({
@@ -2447,9 +2543,8 @@ def install_self_speculation_routes(
                 stream_closed = True
                 queue.put_nowait(None)
 
-        task = asyncio.create_task(_run_fork())
-
         async def _stream():
+            task = asyncio.create_task(_run_fork())
             try:
                 while (line := await queue.get()) is not None:
                     yield line
@@ -2630,6 +2725,18 @@ def _merge_draft_metadata(primary: DraftRequest, duplicate: DraftRequest) -> Dra
         metadata["action_identities"] = action_ids
     if isinstance(fork := duplicate.metadata.get("fork") or primary.metadata.get("fork"), Mapping):
         metadata["fork"] = dict(fork)
+    p_attempt = primary.metadata.get("origin_attempt")
+    d_attempt = duplicate.metadata.get("origin_attempt")
+    p_int = p_attempt if isinstance(p_attempt, int) and not isinstance(p_attempt, bool) else None
+    d_int = d_attempt if isinstance(d_attempt, int) and not isinstance(d_attempt, bool) else None
+    if d_int is not None and (p_int is None or d_int >= p_int):
+        metadata["origin_attempt"] = d_int
+        if isinstance(d_branch := duplicate.metadata.get("branch"), str) and d_branch:
+            metadata["branch"] = d_branch
+    elif p_int is not None:
+        metadata["origin_attempt"] = p_int
+        if isinstance(p_branch := primary.metadata.get("branch"), str) and p_branch:
+            metadata["branch"] = p_branch
     return replace(primary, metadata=metadata)
 
 
@@ -2664,6 +2771,10 @@ def _draft_observation(draft: DraftRequest) -> dict[str, Any]:
     for key in ("score", "profile", "fork"):
         if isinstance(val := meta.get(key), Mapping):
             obs[key] = dict(val)
+    if isinstance(origin_attempt := meta.get("origin_attempt"), int) and not isinstance(origin_attempt, bool):
+        obs["origin_attempt"] = origin_attempt
+    if isinstance(branch := meta.get("branch"), str) and branch:
+        obs["branch"] = branch
     aid = meta.get("action_identity")
     if action_ids := _unique_metadata((() if aid is None else (aid,)) + _metadata_array(meta.get("action_identities"))):
         obs["action_identities"] = action_ids
