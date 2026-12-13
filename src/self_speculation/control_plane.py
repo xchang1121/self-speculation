@@ -1113,11 +1113,17 @@ class SnapshotForkRunner:
                 return (-1, None)
             return (state.tool_boundary_pos, state.tool_boundary_seq)
 
+        def _actor_closed_since_snapshot() -> bool:
+            if copied_prefix is None or (copied_prefix.active_close is None and copied_prefix.last_close_end >= 0):
+                return False
+            state = self.ensure_actor_boundary_state(request_id, envelope_seqs, boundary_seqs)
+            return state is not None and state.active_close is None and state.last_close_end > copied_prefix.last_close_end
+
         async def _run_one_secondary_branch(
             branch_idx: int,
             prefix_toks: list[int],
         ) -> tuple[tuple[ToolCall, ...], str] | None:
-            if _actor_tool_boundary()[0] >= 0 or self._actors.get(request_id) is None:
+            if _actor_tool_boundary()[0] >= 0 or _actor_closed_since_snapshot() or self._actors.get(request_id) is None:
                 return None
             try:
                 branch_seed_text = await _decode_ids(prefix_toks)
@@ -1149,12 +1155,17 @@ class SnapshotForkRunner:
                     branch_iter = self.engine.stream(branch_req).__aiter__()
                     try:
                         async for bchunk in branch_iter:
-                            if self._actors.get(request_id) is None or _actor_tool_boundary()[0] >= 0:
+                            if self._actors.get(request_id) is None or _actor_tool_boundary()[0] >= 0 or _actor_closed_since_snapshot():
                                 break
                             if b_newly := branch_decoder.feed(bchunk):
                                 branch_decoded.extend(b_newly)
                                 break
-                        if not branch_decoded and _actor_tool_boundary()[0] < 0 and self._actors.get(request_id) is not None:
+                        if (
+                            not branch_decoded
+                            and _actor_tool_boundary()[0] < 0
+                            and not _actor_closed_since_snapshot()
+                            and self._actors.get(request_id) is not None
+                        ):
                             branch_decoded.extend(branch_decoder.finish())
                     finally:
                         bclose = getattr(branch_iter, "aclose", None)
@@ -1274,6 +1285,11 @@ class SnapshotForkRunner:
                                 stopped_early = True
                                 break
                             raise ControlRequestClosedError("self-speculation fork superseded by actor tool call")
+                    if _actor_closed_since_snapshot():
+                        if decoded:
+                            stopped_early = True
+                            break
+                        raise ValueError("self-speculation pre-close fork yielded to reasoning close")
                 if first_chunk_ms is None:
                     first_chunk_ms = (time.perf_counter() - fork_built_at) * 1000
                 output_chunks += int(chunk.has_output)
@@ -2824,6 +2840,7 @@ def install_self_speculation_routes(
 
                     step_payload = {**payload, "snapshot": {**base_snap, "attempt": attempt}}
                     after_tokens: int | None = None
+                    copied: _ForkPrefixVersion | None = None
                     try:
                         receipt = await control_plane.fork(
                             step_payload,
@@ -2857,10 +2874,13 @@ def install_self_speculation_routes(
                     except ControlRequestClosedError:
                         break
                     except ValueError:
-                        attempted_failed_prefix = runner.last_fork_prefix(req_id, attempt) or cur_prefix
+                        copied = runner.last_fork_prefix(req_id, attempt) or cur_prefix
+                        attempted_failed_prefix = copied
+                    snap_tokens = copied.token_count if copied is not None else cur_len
                     wait_after_len = max(
                         cur_len,
                         runner.actor_token_count(req_id) if after_tokens is None else after_tokens,
+                        snap_tokens * 2,
                     )
                     attempt += 1
                 queue.put_nowait(
