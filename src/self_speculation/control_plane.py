@@ -2718,9 +2718,7 @@ def install_self_speculation_routes(
                         break
                     except ValueError:
                         pass
-                    after_len = max(cur_len, runner.actor_token_count(req_id) if after_tokens is None else after_tokens)
-                    step = max(after_len - cur_len, 1)
-                    last_len = after_len + step
+                    last_len = max(cur_len, runner.actor_token_count(req_id) if after_tokens is None else after_tokens)
                     attempt += 1
                 queue.put_nowait(
                     json_dumps_bytes({
