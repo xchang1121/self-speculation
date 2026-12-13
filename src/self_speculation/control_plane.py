@@ -563,10 +563,9 @@ class SnapshotForkRunner:
         timeout_s: float | None = None,
         *,
         wake_on_sequences: Sequence[Sequence[int]] = (),
-        wake_on_substring: str | None = None,
         wake_from: int = 0,
     ) -> int | None:
-        """Wait until the Actor has prefill_ready and either > min_len tokens or a wake sequence/substring, or ends."""
+        """Wait until the Actor has prefill_ready and either > min_len tokens or a wake sequence, or ends."""
         if self.max_cached_bases <= 0:
             return None
         deadline = None if timeout_s is None else (time.perf_counter() + max(0.0, timeout_s))
@@ -579,19 +578,12 @@ class SnapshotForkRunner:
                 cur_len = len(entry.generated_ids)
                 if min_len is not None and cur_len > min_len:
                     return cur_len
-                if (wake_on_sequences or wake_on_substring) and cur_len > scan_from:
-                    if wake_on_sequences and any(
+                if wake_on_sequences and cur_len > scan_from:
+                    if any(
                         _find_subsequence(entry.generated_ids, seq, max(0, scan_from - len(seq) + 1)) >= 0
                         for seq in wake_on_sequences
                     ):
                         return cur_len
-                    if wake_on_substring and self.token_decoder is not None:
-                        window = entry.generated_ids[max(0, scan_from - 1) : cur_len]
-                        decoded_window = self.token_decoder(list(window))
-                        if inspect.isawaitable(decoded_window):
-                            decoded_window = await decoded_window
-                        if wake_on_substring in str(decoded_window or ""):
-                            return cur_len
                     scan_from = cur_len
             # prewarm_wait_s bounds waiting for Actor prefill registration; once streaming, wait for tokens/sequences or stream end.
             remaining = None if (deadline is None or (entry.request is not None and entry.prefill_ready)) else (deadline - time.perf_counter())
@@ -839,10 +831,8 @@ class SnapshotForkRunner:
         else:
             base_prompt_token_ids = []
 
-        allow_secondary = options.get("secondary_branches", True) is not False
         collect_logprobs = (
-            allow_secondary
-            and used_exact_token_ids
+            used_exact_token_ids
             and self.engine.capabilities.logprobs
             and self.token_decoder is not None
             and temperature == 0.0
@@ -2671,15 +2661,9 @@ def install_self_speculation_routes(
                     )
                     if outside_before:
                         break
-                    wake_substring: str | None = None
                     if active_close is not None:
-                        if attempt == 1:
-                            wake_seqs: tuple[tuple[int, ...], ...] = (active_close,)
-                            wait_min_len: int | None = last_len
-                        else:
-                            wake_seqs = (active_close,)
-                            wake_substring = "\n\n"
-                            wait_min_len = None
+                        wake_seqs: tuple[tuple[int, ...], ...] = (active_close,)
+                        wait_min_len: int | None = last_len
                     elif woke_on_close:
                         wake_seqs = (*boundary_seqs, *open_seqs)
                         wait_min_len = None
@@ -2694,7 +2678,6 @@ def install_self_speculation_routes(
                         wait_min_len,
                         wait_s if attempt == 1 else None,
                         wake_on_sequences=wake_seqs,
-                        wake_on_substring=wake_substring,
                         wake_from=checked_from,
                     )
                     if cur_len is None:
@@ -2709,8 +2692,7 @@ def install_self_speculation_routes(
                     elif saw_close:
                         woke_on_close = True
                     checked_from = cur_len
-                    step_options = {**options, "secondary_branches": active_after is None}
-                    step_payload = {**payload, "options": step_options, "snapshot": {**base_snap, "attempt": attempt}}
+                    step_payload = {**payload, "snapshot": {**base_snap, "attempt": attempt}}
                     after_tokens: int | None = None
                     try:
                         receipt = await control_plane.fork(
