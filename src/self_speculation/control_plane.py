@@ -329,10 +329,35 @@ class _ActorBoundaryState:
     cursor: int = 0
     scanned: int = 0
     active_close: tuple[int, ...] | None = None
+    active_open_end: int = -1
     last_close_end: int = -1
     last_close_seq: tuple[int, ...] | None = None
     tool_boundary_pos: int = -1
     tool_boundary_seq: tuple[int, ...] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _ForkPrefixVersion:
+    """Immutable snapshot of the exact Actor token prefix copied by one fork attempt."""
+
+    token_count: int
+    active_close: tuple[int, ...] | None
+    active_open_end: int
+    last_close_end: int
+    tool_boundary_pos: int
+
+    @property
+    def envelope_key(self) -> tuple[tuple[int, ...] | None, int, int]:
+        return (self.active_close, self.active_open_end, self.last_close_end)
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "token_count": self.token_count,
+            "in_reasoning": self.active_close is not None,
+            "active_open_end": self.active_open_end,
+            "last_close_end": self.last_close_end,
+            "tool_boundary_pos": self.tool_boundary_pos,
+        }
 
 
 @dataclass(slots=True)
@@ -347,6 +372,7 @@ class _ActorCacheEntry:
     token_event: asyncio.Event | None = None
     rendered_bases: dict[str, tuple[InferenceRequest, Any, str]] = field(default_factory=dict)
     boundary_state: _ActorBoundaryState | None = None
+    last_fork_prefix: tuple[int, _ForkPrefixVersion] | None = None
 
 
 @dataclass(slots=True)
@@ -538,6 +564,7 @@ class SnapshotForkRunner:
                 state.last_close_end = c_pos + len(state.active_close)
                 state.last_close_seq = state.active_close
                 state.active_close = None
+                state.active_open_end = -1
                 pos = state.last_close_end
                 state.cursor = pos
                 continue
@@ -564,6 +591,7 @@ class SnapshotForkRunner:
                 break
             if o_pos >= 0:
                 state.active_close = o_close
+                state.active_open_end = o_pos + o_len
                 pos = o_pos + o_len
                 state.cursor = pos
                 continue
@@ -597,16 +625,47 @@ class SnapshotForkRunner:
                 ),
                 default=1,
             )
+            initial_active = self._initial_active_close(entry, norm_env)
             state = _ActorBoundaryState(
                 rules_key=rules_key,
                 envelope_seqs=norm_env,
                 boundary_seqs=norm_bnd,
                 max_marker_len=max_len,
-                active_close=self._initial_active_close(entry, norm_env),
+                active_close=initial_active,
+                active_open_end=0 if initial_active is not None else -1,
             )
             entry.boundary_state = state
         self._advance_boundary_state(entry, state)
         return state
+
+    def current_prefix_version(
+        self,
+        request_id: str,
+        envelope_seqs: Sequence[tuple[tuple[int, ...], tuple[int, ...]]],
+        boundary_seqs: Sequence[Sequence[int]],
+    ) -> _ForkPrefixVersion | None:
+        entry = self._actors.get(request_id)
+        if entry is None:
+            return None
+        bstate = self.ensure_actor_boundary_state(request_id, envelope_seqs, boundary_seqs)
+        return _ForkPrefixVersion(
+            token_count=len(entry.generated_ids),
+            active_close=bstate.active_close if bstate is not None else None,
+            active_open_end=bstate.active_open_end if bstate is not None else -1,
+            last_close_end=bstate.last_close_end if bstate is not None else -1,
+            tool_boundary_pos=bstate.tool_boundary_pos if bstate is not None else -1,
+        )
+
+    def last_fork_prefix(self, request_id: str, attempt: int) -> _ForkPrefixVersion | None:
+        entry = self._actors.get(request_id)
+        if entry is None or entry.last_fork_prefix is None:
+            return None
+        recorded_attempt, prefix = entry.last_fork_prefix
+        return prefix if recorded_attempt == attempt else None
+
+    def is_actor_ready(self, request_id: str) -> bool:
+        entry = self._actors.get(request_id)
+        return entry is not None and not entry.stream_ended and entry.request is not None and entry.prefill_ready
 
     async def tool_boundary_sequences(self, payload: Mapping[str, Any]) -> tuple[tuple[int, ...], ...]:
         options = payload.get("options") if isinstance(payload.get("options"), Mapping) else {}
@@ -847,6 +906,7 @@ class SnapshotForkRunner:
         track_tc_prefix = False
         envelope_seqs: tuple[tuple[tuple[int, ...], tuple[int, ...]], ...] = ()
         boundary_seqs: tuple[tuple[int, ...], ...] = ()
+        copied_prefix: _ForkPrefixVersion | None = None
         if actor_prompt_ids is not None and entry is not None:
             envelope_seqs = await self.reasoning_envelope_sequences()
             boundary_ids = await self._cached_tokenize(continuation.boundary)
@@ -856,7 +916,15 @@ class SnapshotForkRunner:
                 extra["stop_token_ids"] = [call_close_ids[0]]
             gen_ids = list(entry.generated_ids)
             bstate = self.ensure_actor_boundary_state(request_id, envelope_seqs, boundary_seqs)
-            if bstate is not None and bstate.tool_boundary_pos >= 0:
+            copied_prefix = _ForkPrefixVersion(
+                token_count=len(gen_ids),
+                active_close=bstate.active_close if bstate is not None else None,
+                active_open_end=bstate.active_open_end if bstate is not None else -1,
+                last_close_end=bstate.last_close_end if bstate is not None else -1,
+                tool_boundary_pos=bstate.tool_boundary_pos if bstate is not None else -1,
+            )
+            entry.last_fork_prefix = (probe_attempt, copied_prefix)
+            if copied_prefix.tool_boundary_pos >= 0:
                 raise ControlRequestClosedError("self-speculation fork superseded by actor tool call")
             if bstate is not None and bstate.active_close is not None:
                 if continuation.reasoning_format is not None:
@@ -1338,6 +1406,7 @@ class SnapshotForkRunner:
                 "snapshot_tokens": snapshot.token_count,
                 "snapshot_output_chunks": snapshot.output_chunk_count,
                 "after_tokens": self.actor_token_count(request_id),
+                **({"prefix": copied_prefix.to_mapping()} if copied_prefix is not None else {}),
             },
             "continuation": {
                 "tool_format": continuation.tool_format,
@@ -1609,10 +1678,10 @@ class SelfSpeculationControlPlane:
         self._actor_req_kwargs: dict[str, tuple[dict[str, Any], bytes]] = {}
         self._actor_req_root: dict[str, tuple[str, bytes]] = {}
         self._actor_sig_prefill: dict[tuple[str, bytes, bytes], asyncio.Event] = {}
+        self._actor_id_context: dict[str, asyncio.Event] = {}
         self._actor_id_prefill: dict[str, asyncio.Event] = {}
         self._warmed_prefix_keys: dict[tuple[str, bytes, bytes], None] = {}
         self._warmed_conversation_roots: dict[tuple[str, bytes], None] = {}
-        self._conversation_root_kwargs: dict[tuple[str, bytes], tuple[dict[str, Any], bytes]] = {}
         self._prefix_id_cache: dict[tuple[str, bytes, bytes], tuple[list[int], str]] = {}
         self._drafter_text_prefix_ring: dict[tuple[str, bytes], list[tuple[str, list[int]]]] = {}
         self._drafter_render_lock = threading.Lock()
@@ -1636,10 +1705,6 @@ class SelfSpeculationControlPlane:
             if pinned_kw is not None and (pinned_key is None or pinned_key[0] == model):
                 actor_kw, kw_bytes = pinned_kw
                 return ((model, sig[1], kw_bytes), dict(actor_kw), kw_bytes)
-            if (root := _conversation_root_key(payload)) is not None and root in self._warmed_conversation_roots:
-                if (root_kw := self._conversation_root_kwargs.get(root)) is not None:
-                    actor_kw, kw_bytes = root_kw
-                    return ((model, sig[1], kw_bytes), dict(actor_kw), kw_bytes)
             return None
         actor_kw = self._actor_thinking_kwargs.get(model)
         if actor_kw is None:
@@ -1696,7 +1761,6 @@ class SelfSpeculationControlPlane:
                         self._actor_req_prefix_key[n] = prefix_key
                         if (root := _conversation_root_key(provider_payload)) is not None:
                             self._actor_req_root[n] = root
-                            _lru_put(self._conversation_root_kwargs, root, (kw, kw_bytes), MAX_CACHED_ACTOR_PROMPTS)
                         if wait_for_prefill and prefix_key not in self._warmed_prefix_keys and not self.has_warm_conversation_root(provider_payload):
                             self._actor_sig_prefill.setdefault(prefix_key, asyncio.Event())
                         while len(self._actor_req_prefix_key) > MAX_INFLIGHT_ACTOR_REQUESTS:
@@ -1708,10 +1772,14 @@ class SelfSpeculationControlPlane:
                                 ev.set()
             elif (root := _conversation_root_key(provider_payload)) is not None:
                 self._warmed_conversation_roots.pop(root, None)
-                self._conversation_root_kwargs.pop(root, None)
+        self._signal_actor_id_context(n)
         if not ok or not wait_for_prefill:
             self._signal_actor_id_prefill(n)
         return ok
+
+    def _signal_actor_id_context(self, request_id: str) -> None:
+        if (ev := self._actor_id_context.pop(request_id, None)) is not None:
+            ev.set()
 
     def _signal_actor_id_prefill(self, request_id: str) -> None:
         if (ev := self._actor_id_prefill.pop(request_id, None)) is not None:
@@ -1790,9 +1858,25 @@ class SelfSpeculationControlPlane:
                 except asyncio.TimeoutError:
                     pass
                 return noop
-        if actor_id is not None and actor_id not in self._closed_requests and not self.has_warm_conversation_root(payload):
+        if actor_id is not None and actor_id not in self._closed_requests:
             actor_entry = self.fork_runner._actors.get(actor_id)
-            if actor_entry is None or not actor_entry.prefill_ready:
+            if self.has_warm_conversation_root(payload):
+                if actor_entry is None:
+                    ctx_ev = self._actor_id_context.setdefault(actor_id, asyncio.Event())
+                    while len(self._actor_id_context) > MAX_INFLIGHT_ACTOR_REQUESTS:
+                        evicted_id = next(iter(self._actor_id_context))
+                        if evicted_id == actor_id:
+                            break
+                        self._signal_actor_id_context(evicted_id)
+                    try:
+                        await asyncio.wait_for(ctx_ev.wait(), timeout=timeout_s)
+                    except asyncio.TimeoutError:
+                        if self._actor_id_context.get(actor_id) is ctx_ev and not ctx_ev.is_set():
+                            self._signal_actor_id_context(actor_id)
+                    resolved_key = self._prefix_cache_key(sig, actor_request_id=actor_id)
+                    if resolved_key is None or resolved_key in self._warmed_prefix_keys:
+                        return noop
+            elif actor_entry is None or not actor_entry.prefill_ready:
                 id_ev = self._actor_id_prefill.setdefault(actor_id, asyncio.Event())
                 while len(self._actor_id_prefill) > MAX_INFLIGHT_ACTOR_REQUESTS:
                     evicted_id = next(iter(self._actor_id_prefill))
@@ -2372,11 +2456,18 @@ class SelfSpeculationControlPlane:
                 required_keys=frozenset((_draft_identity(draft),)),
             )
         raw_branches = _serialize_fork_branches((draft, *(() if defer_secondary else secondary_drafts)), attempt)
+        extra_details: dict[str, Any] = {"fork_branches": raw_branches}
+        probe_meta = (draft.metadata.get("fork") or {}).get("probe") if isinstance(draft.metadata, Mapping) else None
+        if isinstance(probe_meta, Mapping):
+            if isinstance(probe_meta.get("prefix"), Mapping):
+                extra_details["fork_prefix"] = dict(probe_meta["prefix"])
+            if isinstance(probe_meta.get("after_tokens"), int):
+                extra_details["fork_after_tokens"] = probe_meta["after_tokens"]
         if waiter is not None:
             resolved = await waiter
-            return replace(resolved, details={**dict(resolved.details), "fork_branches": raw_branches})
+            return replace(resolved, details={**dict(resolved.details), **extra_details})
         assert receipt is not None
-        return replace(receipt, details={**dict(receipt.details), "fork_branches": raw_branches})
+        return replace(receipt, details={**dict(receipt.details), **extra_details})
 
     def _track_task(self, bucket: set[asyncio.Task[None]], coro: Any) -> None:
         task = asyncio.create_task(coro)
@@ -2459,6 +2550,7 @@ class SelfSpeculationControlPlane:
             await asyncio.gather(inflight_write, return_exceptions=True)
         if self.fork_runner is not None:
             self.fork_runner.evict_cached_base(request_id)
+        self._signal_actor_id_context(request_id)
         self._signal_actor_id_prefill(request_id)
         self._actor_req_root.pop(request_id, None)
         self._actor_req_kwargs.pop(request_id, None)
@@ -2655,12 +2747,12 @@ def install_self_speculation_routes(
                 close_seqs = tuple(dict.fromkeys(close_ids for _, close_ids in envelope_seqs))
                 open_seqs = tuple(dict.fromkeys(open_ids for open_ids, _ in envelope_seqs))
                 boundary_seqs = await runner.tool_boundary_sequences(payload)
-                last_close_forked_end = -1
-                checked_from = 0
-                last_len = 0
+                covered_close_end = -1
+                wait_after_len = 0
                 last_receipt: DraftReceipt | None = None
-                seen_primary_sigs: set[tuple[bytes, ...]] = set()
-                converged = False
+                seen_primary_by_env: dict[tuple[tuple[int, ...] | None, int, int], set[tuple[bytes, ...]]] = {}
+                paused_reasoning_env: tuple[tuple[int, ...] | None, int, int] | None = None
+                attempted_failed_prefix: _ForkPrefixVersion | None = None
 
                 def _emit_secondary_ready(sec_attempt: int, sec_drafts: tuple[DraftRequest, ...]) -> None:
                     if stream_closed or not sec_drafts:
@@ -2684,45 +2776,52 @@ def install_self_speculation_routes(
                     )
 
                 while True:
-                    bstate = runner.ensure_actor_boundary_state(req_id, envelope_seqs, boundary_seqs)
-                    if bstate is not None and bstate.tool_boundary_pos >= 0:
+                    cur_prefix = runner.current_prefix_version(req_id, envelope_seqs, boundary_seqs)
+                    if cur_prefix is not None and cur_prefix.tool_boundary_pos >= 0:
                         break
-                    active_close = bstate.active_close if bstate is not None else None
-                    close_end = bstate.last_close_end if bstate is not None else -1
-                    if active_close is not None:
-                        wake_seqs: tuple[tuple[int, ...], ...] = (active_close,)
-                        # When consecutive primary forks converge to identical calls inside reasoning, pause
-                        # redundant mid-reasoning reforks until the reasoning envelope closes.
-                        wait_min_len: int | None = None if converged else last_len
-                    elif close_end >= 0 and close_end == last_close_forked_end:
-                        wake_seqs = (*boundary_seqs, *open_seqs)
-                        wait_min_len = None
-                    elif attempt == 1:
-                        wake_seqs = (*boundary_seqs, *close_seqs)
-                        wait_min_len = last_len
-                    else:
-                        wake_seqs = (*boundary_seqs, *open_seqs)
-                        wait_min_len = None if converged else last_len
-                    cur_len = await runner.wait_for_actor_tokens(
-                        req_id,
-                        wait_min_len,
-                        wait_s if attempt == 1 else None,
-                        wake_on_sequences=wake_seqs,
-                        wake_from=checked_from,
+                    cur_active = cur_prefix.active_close if cur_prefix is not None else None
+                    cur_close_end = cur_prefix.last_close_end if cur_prefix is not None else -1
+                    cur_env = cur_prefix.envelope_key if cur_prefix is not None else (None, -1, -1)
+                    wake_from = cur_prefix.token_count if cur_prefix is not None else 0
+
+                    # Process any reasoning close not yet covered by a successful post-close fork
+                    # (and not already attempted unsuccessfully on this exact prefix).
+                    unhandled_close = (
+                        cur_prefix is not None
+                        and cur_active is None
+                        and cur_close_end >= 0
+                        and cur_close_end > covered_close_end
+                        and cur_prefix != attempted_failed_prefix
+                        and runner.is_actor_ready(req_id)
                     )
-                    if cur_len is None:
-                        break
-                    bstate_after = runner.ensure_actor_boundary_state(req_id, envelope_seqs, boundary_seqs)
-                    if bstate_after is not None and bstate_after.tool_boundary_pos >= 0:
-                        break
-                    close_end_after = bstate_after.last_close_end if bstate_after is not None else -1
-                    active_after = bstate_after.active_close if bstate_after is not None else None
-                    if active_after != active_close or close_end_after != close_end:
-                        converged = False
-                        seen_primary_sigs.clear()
-                    if active_after is None and close_end_after >= 0:
-                        last_close_forked_end = close_end_after
-                    checked_from = cur_len
+                    if not unhandled_close:
+                        if cur_active is not None:
+                            wake_seqs: tuple[tuple[int, ...], ...] = (cur_active,)
+                            wait_min_len: int | None = None if paused_reasoning_env == cur_env else wait_after_len
+                        elif cur_close_end >= 0 and cur_close_end <= covered_close_end:
+                            wake_seqs = (*boundary_seqs, *open_seqs)
+                            wait_min_len = None
+                        elif attempt == 1:
+                            wake_seqs = (*boundary_seqs, *close_seqs)
+                            wait_min_len = wait_after_len
+                        else:
+                            wake_seqs = (*boundary_seqs, *open_seqs)
+                            wait_min_len = None if paused_reasoning_env == cur_env else wait_after_len
+                        cur_len = await runner.wait_for_actor_tokens(
+                            req_id,
+                            wait_min_len,
+                            wait_s if attempt == 1 else None,
+                            wake_on_sequences=wake_seqs,
+                            wake_from=wake_from,
+                        )
+                        if cur_len is None:
+                            break
+                        cur_prefix = runner.current_prefix_version(req_id, envelope_seqs, boundary_seqs)
+                        if cur_prefix is not None and cur_prefix.tool_boundary_pos >= 0:
+                            break
+                    else:
+                        cur_len = cur_prefix.token_count
+
                     step_payload = {**payload, "snapshot": {**base_snap, "attempt": attempt}}
                     after_tokens: int | None = None
                     try:
@@ -2732,18 +2831,21 @@ def install_self_speculation_routes(
                             on_secondary_ready=_emit_secondary_ready,
                         )
                         last_receipt = receipt
-                        for cand in (receipt.details.get("bundle") or {}).get("candidates") or ():
-                            probe = (cand.get("fork") or {}).get("probe") if isinstance(cand, Mapping) else None
-                            if isinstance(probe, Mapping) and probe.get("attempt") == attempt and isinstance(probe.get("after_tokens"), int):
-                                after_tokens = probe["after_tokens"]
-                                break
-                        cur_primary = tuple(primary_calls_by_attempt.get(attempt) or ())
-                        if cur_primary:
-                            if cur_primary in seen_primary_sigs:
-                                converged = True
-                            else:
-                                converged = False
-                                seen_primary_sigs.add(cur_primary)
+                        raw_after = receipt.details.get("fork_after_tokens")
+                        if isinstance(raw_after, int):
+                            after_tokens = raw_after
+                        copied = runner.last_fork_prefix(req_id, attempt) or cur_prefix
+                        if copied is not None:
+                            if copied.active_close is None and copied.last_close_end >= 0:
+                                covered_close_end = max(covered_close_end, copied.last_close_end)
+                            cur_primary = tuple(primary_calls_by_attempt.get(attempt) or ())
+                            if cur_primary and (copied.active_close is not None or copied.last_close_end < 0):
+                                env_seen = seen_primary_by_env.setdefault(copied.envelope_key, set())
+                                if cur_primary in env_seen:
+                                    paused_reasoning_env = copied.envelope_key
+                                else:
+                                    env_seen.add(cur_primary)
+                        attempted_failed_prefix = None
                         queue.put_nowait(
                             json_dumps_bytes({
                                 "event": "attempt_done",
@@ -2755,9 +2857,11 @@ def install_self_speculation_routes(
                     except ControlRequestClosedError:
                         break
                     except ValueError:
-                        pass
-                    after_len = max(cur_len, runner.actor_token_count(req_id) if after_tokens is None else after_tokens)
-                    last_len = after_len
+                        attempted_failed_prefix = runner.last_fork_prefix(req_id, attempt) or cur_prefix
+                    wait_after_len = max(
+                        cur_len,
+                        runner.actor_token_count(req_id) if after_tokens is None else after_tokens,
+                    )
                     attempt += 1
                 queue.put_nowait(
                     json_dumps_bytes({

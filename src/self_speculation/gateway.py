@@ -628,13 +628,13 @@ def create_gateway_app(
                 if key is not None and drafter_branch_groups.get(key) is group:
                     drafter_branch_groups.pop(key, None)
 
-        async def _fail_unstarted_batch_placeholders(group_id: str) -> None:
+        async def _fail_unstarted_batch_placeholders(group_id: str, *, exclude_key: Any = None) -> None:
             if not group_id:
                 return
             stale = [
                 (k, g)
                 for k, g in list(drafter_branch_groups.items())
-                if not g.primary_started and g.primary_batch_id == group_id
+                if not g.primary_started and g.primary_batch_id == group_id and k != exclude_key
             ]
             for k, g in stale:
                 _remove_group_if_same(k, g)
@@ -740,7 +740,7 @@ def create_gateway_app(
                         else DRAFTER_MAX_BRANCHES
                     )
                     labelled_slot = bool(batch_group_id and batch_branch_index is not None)
-                    batch_scoped_key = (batch_compat, "batch", batch_group_id) if labelled_slot else base_group_key
+                    batch_scoped_key = (base_group_key, "batch", batch_group_id) if labelled_slot else base_group_key
 
                     def _drop_if_failed(key: Any) -> _DrafterBranchGroup | None:
                         grp = drafter_branch_groups.get(key)
@@ -771,6 +771,7 @@ def create_gateway_app(
                         own_group = _drop_if_failed(batch_scoped_key)
                         shared_group = _drop_if_failed(base_group_key)
                         if batch_branch_index == 0:
+                            await _fail_unstarted_batch_placeholders(batch_group_id, exclude_key=batch_scoped_key)
                             if own_group is not None and not own_group.primary_started:
                                 registered_keys = [batch_scoped_key]
                                 if shared_group is None:
@@ -802,10 +803,11 @@ def create_gateway_app(
                                 _release_prefill(False)
                                 branch_mode = "independent"
                         else:
-                            # Logical position k >= 1 always addresses alternative index k - 1.
+                            # Logical position k >= 1 always addresses alternative index k - 1 for matching content only.
                             target_idx = batch_branch_index - 1
                             _release_prefill(False)
                             wait_group = own_group
+                            batch_mismatched = False
                             if wait_group is None:
                                 if (
                                     shared_group is not None
@@ -816,8 +818,13 @@ def create_gateway_app(
                                     )
                                 ):
                                     wait_group = shared_group
+                                elif any(
+                                    g.primary_started and not g.failed and g.primary_batch_id == batch_group_id
+                                    for g in drafter_branch_groups.values()
+                                ):
+                                    batch_mismatched = True
                                 else:
-                                    # Wait on this batch's own placeholder so arrival order cannot make slot > 0 become primary.
+                                    # Wait on this content-bound batch placeholder so arrival order cannot make slot > 0 become primary.
                                     wait_group = _DrafterBranchGroup(
                                         created_at=now_mono,
                                         prompt_ids=list(raw_prompt),
@@ -831,33 +838,34 @@ def create_gateway_app(
                                     drafter_branch_groups[batch_scoped_key] = wait_group
                                     _evict_group_overflow()
                             branch_entry: tuple[tuple[int, ...], str] | None = None
-                            now_wait = time.perf_counter()
-                            arrival_deadline = now_wait + max(config.prewarm_wait_s, 0.0)
-                            deadline = now_wait + config.fork_timeout_s
-                            async with wait_group.changed:
-                                while target_idx >= len(wait_group.branches) and not wait_group.primary_done:
-                                    now_loop = time.perf_counter()
-                                    limit = deadline if wait_group.primary_started else min(deadline, arrival_deadline)
-                                    remaining = limit - now_loop
-                                    if remaining <= 0:
-                                        if not wait_group.primary_started and not wait_group.primary_done:
-                                            _remove_group_if_same(batch_scoped_key, wait_group)
-                                            wait_group.failed = True
-                                            wait_group.primary_done = True
-                                            wait_group.changed.notify_all()
-                                        break
-                                    try:
-                                        await asyncio.wait_for(wait_group.changed.wait(), timeout=remaining)
-                                    except asyncio.TimeoutError:
-                                        if not wait_group.primary_started and not wait_group.primary_done:
-                                            _remove_group_if_same(batch_scoped_key, wait_group)
-                                            wait_group.failed = True
-                                            wait_group.primary_done = True
-                                            wait_group.changed.notify_all()
-                                        break
-                                if target_idx < len(wait_group.branches):
-                                    branch_entry = wait_group.branches[target_idx]
-                            if branch_entry is not None:
+                            if wait_group is not None and not batch_mismatched:
+                                now_wait = time.perf_counter()
+                                arrival_deadline = now_wait + max(config.prewarm_wait_s, 0.0)
+                                deadline = now_wait + config.fork_timeout_s
+                                async with wait_group.changed:
+                                    while target_idx >= len(wait_group.branches) and not wait_group.primary_done:
+                                        now_loop = time.perf_counter()
+                                        limit = deadline if wait_group.primary_started else min(deadline, arrival_deadline)
+                                        remaining = limit - now_loop
+                                        if remaining <= 0:
+                                            if not wait_group.primary_started and not wait_group.primary_done:
+                                                _remove_group_if_same(batch_scoped_key, wait_group)
+                                                wait_group.failed = True
+                                                wait_group.primary_done = True
+                                                wait_group.changed.notify_all()
+                                            break
+                                        try:
+                                            await asyncio.wait_for(wait_group.changed.wait(), timeout=remaining)
+                                        except asyncio.TimeoutError:
+                                            if not wait_group.primary_started and not wait_group.primary_done:
+                                                _remove_group_if_same(batch_scoped_key, wait_group)
+                                                wait_group.failed = True
+                                                wait_group.primary_done = True
+                                                wait_group.changed.notify_all()
+                                            break
+                                    if target_idx < len(wait_group.branches):
+                                        branch_entry = wait_group.branches[target_idx]
+                            if branch_entry is not None and wait_group is not None:
                                 prefix_toks, _alt_text = branch_entry
                                 comp_body["prompt"] = [*wait_group.prompt_ids, *prefix_toks]
                                 comp_body["temperature"] = 0.0
@@ -865,7 +873,9 @@ def create_gateway_app(
                                 branch_seed_text = tokenizer.decode(list(prefix_toks), skip_special_tokens=False)
                                 branch_mode = f"branch_{target_idx}"
                             elif (
-                                wait_group.primary_done
+                                wait_group is not None
+                                and not batch_mismatched
+                                and wait_group.primary_done
                                 and not wait_group.failed
                                 and target_idx < wait_group.max_branches
                             ):
