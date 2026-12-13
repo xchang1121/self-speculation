@@ -27,7 +27,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -75,8 +75,19 @@ TOOL_CALL_ID_HEX_LENGTH = 12
 FALLBACK_SPECIAL_TAGS = ("<tool_call>", "</tool_call>", "<think>", "</think>")
 ACTOR_REQUEST_ID_HEADER = "x-speculation-actor-id"
 BRANCH_COUNT_HEADER = "x-speculation-branches"
+BRANCH_GROUP_HEADER = "x-speculation-branch-group"
+BRANCH_INDEX_HEADER = "x-speculation-branch-index"
 HOP_BY_HOP_REQUEST_HEADERS = frozenset(
-    {"host", "content-length", "transfer-encoding", "content-encoding", ACTOR_REQUEST_ID_HEADER, BRANCH_COUNT_HEADER}
+    {
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "content-encoding",
+        ACTOR_REQUEST_ID_HEADER,
+        BRANCH_COUNT_HEADER,
+        BRANCH_GROUP_HEADER,
+        BRANCH_INDEX_HEADER,
+    }
 )
 HOP_BY_HOP_RESPONSE_HEADERS = frozenset({"content-length", "transfer-encoding", "content-encoding"})
 
@@ -122,8 +133,10 @@ class _DrafterBranchGroup:
     changed: asyncio.Condition
     primary_token_ids: list[int]
     branches: list[tuple[tuple[int, ...], str]]
+    primary_batch_id: str = ""
+    batch_next_branch: dict[str, int] = field(default_factory=dict)
+    batch_slot_claim: dict[tuple[str, int], int] = field(default_factory=dict)
     primary_done: bool = False
-    next_branch: int = 0
     succeeded: bool = False
     failed: bool = False
 
@@ -590,6 +603,12 @@ def create_gateway_app(
             requested_branches = int(raw_branch_count) if raw_branch_count else 0
         except ValueError:
             requested_branches = 0
+        batch_group_id = (request.headers.get(BRANCH_GROUP_HEADER) or "").strip()
+        raw_branch_index = (request.headers.get(BRANCH_INDEX_HEADER) or "").strip()
+        try:
+            batch_branch_index: int | None = int(raw_branch_index) if raw_branch_index else None
+        except ValueError:
+            batch_branch_index = None
         kv_plan: dict[str, Any] | None = None
         raw_release_prefill = lambda _warmed=False: None
         prefill_released = False
@@ -621,29 +640,32 @@ def create_gateway_app(
                     actor_request_id=actor_req_id,
                     prefix_key=prefix_ctx[0] if prefix_ctx is not None else None,
                 )
-                if prefix_ctx is None:
-                    prefix_ctx = control_plane.resolve_prefix_context(
-                        parsed_body, prefix_sig=prefix_sig, actor_request_id=actor_req_id
-                    )
-                render = lambda m, t, kw: _apply_chat_template(tokenizer, m, t, tokenize=False, kwargs=dict(kw))
-                pinned_key = prefix_ctx[0] if prefix_ctx is not None else None
-                if control_plane.has_cached_prefix(prefix_sig, prefix_key=pinned_key):
-                    kv_plan = control_plane.plan_kv_shared_chat_request(
-                        parsed_body,
-                        render_prompt=render,
-                        encode_tokens=encode_draft,
-                        prefix_sig=prefix_sig,
-                        prefix_context=prefix_ctx,
-                    )
+                prefix_ctx = control_plane.resolve_prefix_context(
+                    parsed_body, prefix_sig=prefix_sig, actor_request_id=actor_req_id
+                )
+                if actor_req_id is not None and prefix_ctx is None:
+                    # Explicit actor_req_id was not bound with thinking template; keep independent path rather than borrowing another actor's template.
+                    kv_plan = None
                 else:
-                    kv_plan = await asyncio.to_thread(
-                        control_plane.plan_kv_shared_chat_request,
-                        parsed_body,
-                        render_prompt=render,
-                        encode_tokens=encode_draft,
-                        prefix_sig=prefix_sig,
-                        prefix_context=prefix_ctx,
-                    )
+                    render = lambda m, t, kw: _apply_chat_template(tokenizer, m, t, tokenize=False, kwargs=dict(kw))
+                    pinned_key = prefix_ctx[0] if prefix_ctx is not None else None
+                    if control_plane.has_cached_prefix(prefix_sig, prefix_key=pinned_key):
+                        kv_plan = control_plane.plan_kv_shared_chat_request(
+                            parsed_body,
+                            render_prompt=render,
+                            encode_tokens=encode_draft,
+                            prefix_sig=prefix_sig,
+                            prefix_context=prefix_ctx,
+                        )
+                    else:
+                        kv_plan = await asyncio.to_thread(
+                            control_plane.plan_kv_shared_chat_request,
+                            parsed_body,
+                            render_prompt=render,
+                            encode_tokens=encode_draft,
+                            prefix_sig=prefix_sig,
+                            prefix_context=prefix_ctx,
+                        )
             except Exception as exc:
                 emit({"event": "drafter_kv_shared_err", "error": f"{type(exc).__name__}: {exc}"})
                 kv_plan = None
@@ -693,6 +715,7 @@ def create_gateway_app(
                             changed=asyncio.Condition(),
                             primary_token_ids=[],
                             branches=[],
+                            primary_batch_id=batch_group_id,
                         )
                         drafter_branch_groups[group_key] = primary_group
                         while len(drafter_branch_groups) > DRAFTER_MAX_BRANCH_GROUPS:
@@ -702,25 +725,39 @@ def create_gateway_app(
                         comp_body["return_token_ids"] = True
                         comp_body["return_tokens_as_token_ids"] = True
                         branch_mode = "primary"
+                    elif batch_group_id and batch_group_id != existing_group.primary_batch_id and batch_branch_index == 0:
+                        # Independent consumer batch's primary slot runs independently with full KV prefix reuse
+                        # rather than inheriting another batch's cursor or exhausted state.
+                        _release_prefill(False)
+                        branch_mode = "independent"
                     else:
                         # Release any prefill gate before waiting so siblings can never deadlock on primary.
                         _release_prefill(False)
                         b_idx: int | None = None
                         branch_entry: tuple[tuple[int, ...], str] | None = None
+                        slot_key = (batch_group_id, batch_branch_index) if (batch_group_id and batch_branch_index is not None) else None
                         deadline = time.perf_counter() + config.fork_timeout_s
                         async with existing_group.changed:
-                            while existing_group.next_branch >= len(existing_group.branches) and not existing_group.primary_done:
-                                remaining = deadline - time.perf_counter()
-                                if remaining <= 0:
-                                    break
-                                try:
-                                    await asyncio.wait_for(existing_group.changed.wait(), timeout=remaining)
-                                except asyncio.TimeoutError:
-                                    break
-                            if existing_group.next_branch < len(existing_group.branches):
-                                b_idx = existing_group.next_branch
-                                existing_group.next_branch += 1
+                            prior_claim = existing_group.batch_slot_claim.get(slot_key) if slot_key is not None else None
+                            if prior_claim is not None and prior_claim < len(existing_group.branches):
+                                b_idx = prior_claim
                                 branch_entry = existing_group.branches[b_idx]
+                            else:
+                                while existing_group.batch_next_branch.get(batch_group_id, 0) >= len(existing_group.branches) and not existing_group.primary_done:
+                                    remaining = deadline - time.perf_counter()
+                                    if remaining <= 0:
+                                        break
+                                    try:
+                                        await asyncio.wait_for(existing_group.changed.wait(), timeout=remaining)
+                                    except asyncio.TimeoutError:
+                                        break
+                                cursor = existing_group.batch_next_branch.get(batch_group_id, 0)
+                                if cursor < len(existing_group.branches):
+                                    b_idx = cursor
+                                    existing_group.batch_next_branch[batch_group_id] = cursor + 1
+                                    if slot_key is not None:
+                                        existing_group.batch_slot_claim[slot_key] = b_idx
+                                    branch_entry = existing_group.branches[b_idx]
                         if b_idx is not None and branch_entry is not None:
                             prefix_toks, _alt_text = branch_entry
                             comp_body["prompt"] = [*existing_group.prompt_ids, *prefix_toks]
@@ -728,7 +765,11 @@ def create_gateway_app(
                             _apply_close_stop()
                             branch_seed_text = tokenizer.decode(list(prefix_toks), skip_special_tokens=False)
                             branch_mode = f"branch_{b_idx}"
-                        elif existing_group.primary_done and not existing_group.failed:
+                        elif existing_group.primary_done and not existing_group.failed and (
+                            batch_group_id == existing_group.primary_batch_id
+                            or existing_group.batch_next_branch.get(batch_group_id, 0) > 0
+                            or (batch_branch_index is not None and batch_branch_index > 0)
+                        ):
                             skip_mode = "skipped_empty" if not existing_group.branches else "skipped_exhausted"
                             async def empty_branch_stream():
                                 chat_id = f"chatcmpl-kv-{uuid.uuid4().hex[:CHAT_COMPLETION_ID_HEX_LENGTH]}"
@@ -737,6 +778,7 @@ def create_gateway_app(
                                 emit({
                                     "event": "drafter_kv_shared", "cache_mode": kv_plan["cache_mode"],
                                     "branch_mode": skip_mode,
+                                    **({"branch_group": batch_group_id} if batch_group_id else {}),
                                     "ttft_ms": None,
                                     "total_ms": round((time.perf_counter() - t_start) * 1000, 2), "calls": 0,
                                     "early_stop": True, "single_call": True,

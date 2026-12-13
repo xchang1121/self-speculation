@@ -399,7 +399,20 @@ class V2GPUOverlayEngine:
             return False
         if slot in self._slot_dirty:
             self.sync_request_to_store(request_id, store, release=False)
-        return self._slot_layout.get(slot) == incoming_layout
+        unchanged = self._slot_layout.get(slot) == incoming_layout
+        if unchanged:
+            state = store.get_request_state(request_id)
+            pend = state.pending if state is not None else None
+            if pend is not None:
+                self._initial_pending_meta[slot] = (
+                    int(pend.candidate_index),
+                    pend.candidate_id,
+                    tuple(pend.candidate_ids),
+                    tuple(pend.sources),
+                )
+                with torch.inference_mode():
+                    self._slot_state_gpu[slot, 4] = -1
+        return unchanged
 
     def finish_bundle_update(self, request_id: str, store: Any) -> None:
         """Refresh a kept slot in place after store registration, or release it if unhostable."""

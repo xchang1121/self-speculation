@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from .continuations import ContinuationPlanner
+from .continuations import ContinuationPlanner, _active_envelope
 from .decoding import ParserRegistry, default_parser_registry
 from .drafts import (
     DraftBoundary,
@@ -449,6 +449,19 @@ class SnapshotForkRunner:
         entry = self._actors.get(request_id)
         return len(entry.generated_ids) if entry is not None else 0
 
+    async def reasoning_envelope_sequences(
+        self,
+    ) -> tuple[tuple[tuple[int, ...], tuple[int, ...]], ...]:
+        pairs: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+        for env in self.continuation_planner.envelopes:
+            if env.open and env.close:
+                open_ids = await self._cached_tokenize(env.open)
+                close_ids = await self._cached_tokenize(env.close)
+                pair = (open_ids, close_ids)
+                if open_ids and close_ids and pair not in pairs:
+                    pairs.append(pair)
+        return tuple(pairs)
+
     async def reasoning_close_sequences(self) -> tuple[tuple[int, ...], ...]:
         seqs: list[tuple[int, ...]] = []
         for env in self.continuation_planner.envelopes:
@@ -457,6 +470,60 @@ class SnapshotForkRunner:
                 if ids and ids not in seqs:
                     seqs.append(ids)
         return tuple(seqs)
+
+    def actor_reasoning_boundary_state(
+        self,
+        request_id: str,
+        envelope_seqs: Sequence[tuple[tuple[int, ...], tuple[int, ...]]],
+        boundary_seqs: Sequence[Sequence[int]],
+    ) -> tuple[tuple[int, ...] | None, bool, bool]:
+        """Return ``(active_close_seq, saw_reasoning_close, saw_tool_boundary_outside_reasoning)``."""
+        entry = self._actors.get(request_id)
+        if entry is None:
+            return (None, False, False)
+        active_close: tuple[int, ...] | None = None
+        if entry.prompt_text is not None:
+            env = _active_envelope(entry.prompt_text, "", self.continuation_planner.envelopes)
+            if env is not None:
+                active_close = self._token_seq_cache.get(env.close) or None
+        elif entry.prompt_ids:
+            tail = entry.prompt_ids[-ACTOR_PROMPT_TAIL_TOKENS:]
+            best_pos = -1
+            for open_ids, close_ids in envelope_seqs:
+                o_pos = _find_subsequence(tail, open_ids, 0)
+                if o_pos >= 0 and _find_subsequence(tail, close_ids, o_pos + len(open_ids)) < 0 and o_pos > best_pos:
+                    best_pos = o_pos
+                    active_close = close_ids
+        gen = entry.generated_ids
+        pos = 0
+        saw_close = False
+        while pos < len(gen):
+            if active_close is not None:
+                c_pos = _find_subsequence(gen, active_close, pos)
+                if c_pos < 0:
+                    return (active_close, saw_close, False)
+                pos = c_pos + len(active_close)
+                active_close = None
+                saw_close = True
+                continue
+            b_pos = -1
+            for seq in boundary_seqs:
+                found = _find_subsequence(gen, seq, pos)
+                if found >= 0 and (b_pos < 0 or found < b_pos):
+                    b_pos = found
+            o_best: tuple[int, int, tuple[int, ...] | None] = (-1, 0, None)
+            for open_ids, close_ids in envelope_seqs:
+                found = _find_subsequence(gen, open_ids, pos)
+                if found >= 0 and (o_best[0] < 0 or found < o_best[0]):
+                    o_best = (found, len(open_ids), close_ids)
+            if b_pos >= 0 and (o_best[0] < 0 or b_pos < o_best[0]):
+                return (None, saw_close, True)
+            if o_best[0] >= 0:
+                pos = o_best[0] + o_best[1]
+                active_close = o_best[2]
+                continue
+            break
+        return (active_close, saw_close, False)
 
     async def tool_boundary_sequences(self, payload: Mapping[str, Any]) -> tuple[tuple[int, ...], ...]:
         options = payload.get("options") if isinstance(payload.get("options"), Mapping) else {}
@@ -1518,6 +1585,7 @@ class SelfSpeculationControlPlane:
             if pinned_kw is not None and (pinned_key is None or pinned_key[0] == model):
                 actor_kw, kw_bytes = pinned_kw
                 return ((model, sig[1], kw_bytes), dict(actor_kw), kw_bytes)
+            return None
         actor_kw = self._actor_thinking_kwargs.get(model)
         if actor_kw is None:
             return None
@@ -1540,6 +1608,8 @@ class SelfSpeculationControlPlane:
             pinned = self._actor_req_prefix_key.get(actor_request_id)
             if pinned is not None and pinned[0] == sig[0]:
                 kw_bytes = pinned[2]
+            else:
+                return None
         if kw_bytes is None:
             kw_bytes = self._actor_thinking_kw_bytes.get(sig[0], b"")
         return (sig[0], sig[1], kw_bytes)
@@ -1651,18 +1721,17 @@ class SelfSpeculationControlPlane:
             return noop
         actor_id = str(actor_request_id or "").strip() or None
         resolved_key = prefix_key if prefix_key is not None else self._prefix_cache_key(sig, actor_request_id=actor_id)
-        if resolved_key is None:
-            return noop
-        if resolved_key in self._warmed_prefix_keys:
+        if resolved_key is not None and resolved_key in self._warmed_prefix_keys:
             return noop
         root = _conversation_root_key(payload)
-        ev = self._actor_sig_prefill.get(resolved_key)
-        if ev is not None and not ev.is_set():
-            try:
-                await asyncio.wait_for(ev.wait(), timeout=timeout_s)
-            except asyncio.TimeoutError:
-                pass
-            return noop
+        if resolved_key is not None:
+            ev = self._actor_sig_prefill.get(resolved_key)
+            if ev is not None and not ev.is_set():
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=timeout_s)
+                except asyncio.TimeoutError:
+                    pass
+                return noop
         if root is not None and root not in self._warmed_conversation_roots:
             rev = self._actor_root_prefill.get(root)
             if rev is not None and not rev.is_set():
@@ -1703,6 +1772,8 @@ class SelfSpeculationControlPlane:
                         except asyncio.TimeoutError:
                             pass
                         return noop
+        if resolved_key is None:
+            return noop
         leader = asyncio.Event()
         self._actor_sig_prefill[resolved_key] = leader
         root_leader: asyncio.Event | None = None
@@ -2543,7 +2614,9 @@ def install_self_speculation_routes(
                 )
                 base_snap = dict(payload.get("snapshot") or {}) if isinstance(payload.get("snapshot"), Mapping) else {}
                 attempt = _positive_integer(base_snap.get("attempt"), field="snapshot.attempt", fallback=1)
-                close_seqs = await runner.reasoning_close_sequences()
+                envelope_seqs = await runner.reasoning_envelope_sequences()
+                close_seqs = tuple(dict.fromkeys(close_ids for _, close_ids in envelope_seqs))
+                open_seqs = tuple(dict.fromkeys(open_ids for open_ids, _ in envelope_seqs))
                 boundary_seqs = await runner.tool_boundary_sequences(payload)
                 woke_on_close = False
                 checked_from = 0
@@ -2572,19 +2645,40 @@ def install_self_speculation_routes(
                     )
 
                 while True:
-                    wake_seqs = (*boundary_seqs, *(() if woke_on_close else close_seqs))
+                    active_close, _, outside_before = runner.actor_reasoning_boundary_state(
+                        req_id, envelope_seqs, boundary_seqs
+                    )
+                    if outside_before:
+                        break
+                    if active_close is not None:
+                        wake_seqs: tuple[tuple[int, ...], ...] = (active_close,)
+                        wait_min_len: int | None = last_len
+                    elif woke_on_close:
+                        wake_seqs = (*boundary_seqs, *open_seqs)
+                        wait_min_len = None
+                    elif attempt == 1:
+                        wake_seqs = (*boundary_seqs, *close_seqs)
+                        wait_min_len = last_len
+                    else:
+                        wake_seqs = (*boundary_seqs, *open_seqs)
+                        wait_min_len = last_len
                     cur_len = await runner.wait_for_actor_tokens(
                         req_id,
-                        last_len,
+                        wait_min_len,
                         wait_s if attempt == 1 else None,
                         wake_on_sequences=wake_seqs,
                         wake_from=checked_from,
                     )
                     if cur_len is None:
                         break
-                    if boundary_seqs and runner.has_any_token_sequence(req_id, boundary_seqs, checked_from):
+                    active_after, saw_close, outside_boundary = runner.actor_reasoning_boundary_state(
+                        req_id, envelope_seqs, boundary_seqs
+                    )
+                    if outside_boundary:
                         break
-                    if not woke_on_close and runner.has_any_token_sequence(req_id, close_seqs, checked_from):
+                    if active_after is not None:
+                        woke_on_close = False
+                    elif saw_close:
                         woke_on_close = True
                     checked_from = cur_len
                     step_payload = {**payload, "snapshot": {**base_snap, "attempt": attempt}}
