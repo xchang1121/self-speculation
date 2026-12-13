@@ -354,10 +354,47 @@ class _ForkPrefixVersion:
         return {
             "token_count": self.token_count,
             "in_reasoning": self.active_close is not None,
+            "active_close": list(self.active_close) if self.active_close is not None else None,
             "active_open_end": self.active_open_end,
             "last_close_end": self.last_close_end,
             "tool_boundary_pos": self.tool_boundary_pos,
         }
+
+    @classmethod
+    def from_mapping(cls, raw: Any) -> "_ForkPrefixVersion | None":
+        if not isinstance(raw, Mapping):
+            return None
+        tc = raw.get("token_count")
+        ao = raw.get("active_open_end")
+        lc = raw.get("last_close_end")
+        tb = raw.get("tool_boundary_pos")
+        ac = raw.get("active_close")
+        if not all(isinstance(v, int) and not isinstance(v, bool) for v in (tc, ao, lc, tb)):
+            return None
+        active_close = tuple(int(t) for t in ac) if isinstance(ac, (list, tuple)) else None
+        return cls(
+            token_count=tc,
+            active_close=active_close,
+            active_open_end=ao,
+            last_close_end=lc,
+            tool_boundary_pos=tb,
+        )
+
+
+class _ForkYieldedError(Exception):
+    """Internal signal: a pre-close fork yielded immediately upon Actor reasoning close."""
+
+    def __init__(self, prefix: _ForkPrefixVersion | None) -> None:
+        super().__init__("self-speculation pre-close fork yielded to reasoning close")
+        self.prefix = prefix
+
+
+class _ForkEmptyError(ValueError):
+    """ValueError carrying the exact immutable prefix consumed before an empty fork."""
+
+    def __init__(self, message: str, prefix: _ForkPrefixVersion | None) -> None:
+        super().__init__(message)
+        self.prefix = prefix
 
 
 @dataclass(slots=True)
@@ -372,7 +409,7 @@ class _ActorCacheEntry:
     token_event: asyncio.Event | None = None
     rendered_bases: dict[str, tuple[InferenceRequest, Any, str]] = field(default_factory=dict)
     boundary_state: _ActorBoundaryState | None = None
-    last_fork_prefix: tuple[int, _ForkPrefixVersion] | None = None
+    boundary_waiters: set[asyncio.Event] = field(default_factory=set)
 
 
 @dataclass(slots=True)
@@ -420,6 +457,7 @@ class SnapshotForkRunner:
                 oldest.prewarm_event.set()
             if oldest.token_event is not None:
                 oldest.token_event.set()
+            self._wake_boundaries(oldest)
         return entry
 
     def _wake_prewarm(self, entry: _ActorCacheEntry) -> None:
@@ -432,6 +470,11 @@ class SnapshotForkRunner:
         if entry.token_event is not None:
             entry.token_event.set()
             entry.token_event = None
+
+    @staticmethod
+    def _wake_boundaries(entry: _ActorCacheEntry) -> None:
+        for waiter in tuple(entry.boundary_waiters):
+            waiter.set()
 
     def register_actor_context(
         self, request_id: str, provider_payload: Mapping[str, Any], *, wait_for_prefill: bool = False
@@ -487,6 +530,7 @@ class SnapshotForkRunner:
                 entry.stream_ended = True
                 self._wake_prewarm(entry)
                 self._wake_tokens(entry)
+                self._wake_boundaries(entry)
 
     def evict_cached_base(self, request_id: str) -> None:
         entry = self._actors.pop(request_id, None)
@@ -496,6 +540,7 @@ class SnapshotForkRunner:
                 entry.prewarm_event.set()
                 entry.prewarm_event = None
             self._wake_tokens(entry)
+            self._wake_boundaries(entry)
 
     def actor_token_count(self, request_id: str) -> int:
         entry = self._actors.get(request_id)
@@ -554,6 +599,8 @@ class SnapshotForkRunner:
         total = len(gen)
         if total <= state.scanned:
             return
+        prev_close = state.last_close_end
+        prev_bpos = state.tool_boundary_pos
         pos = state.cursor
         while pos < total:
             if state.active_close is not None:
@@ -598,6 +645,8 @@ class SnapshotForkRunner:
             state.cursor = max(pos, total - state.max_marker_len + 1)
             break
         state.scanned = total
+        if state.last_close_end > prev_close or (prev_bpos < 0 <= state.tool_boundary_pos):
+            SnapshotForkRunner._wake_boundaries(entry)
 
     def ensure_actor_boundary_state(
         self,
@@ -656,12 +705,9 @@ class SnapshotForkRunner:
             tool_boundary_pos=bstate.tool_boundary_pos if bstate is not None else -1,
         )
 
-    def last_fork_prefix(self, request_id: str, attempt: int) -> _ForkPrefixVersion | None:
+    def has_exact_prompt_ids(self, request_id: str) -> bool:
         entry = self._actors.get(request_id)
-        if entry is None or entry.last_fork_prefix is None:
-            return None
-        recorded_attempt, prefix = entry.last_fork_prefix
-        return prefix if recorded_attempt == attempt else None
+        return entry is not None and bool(entry.prompt_ids)
 
     def is_actor_ready(self, request_id: str) -> bool:
         entry = self._actors.get(request_id)
@@ -923,7 +969,6 @@ class SnapshotForkRunner:
                 last_close_end=bstate.last_close_end if bstate is not None else -1,
                 tool_boundary_pos=bstate.tool_boundary_pos if bstate is not None else -1,
             )
-            entry.last_fork_prefix = (probe_attempt, copied_prefix)
             if copied_prefix.tool_boundary_pos >= 0:
                 raise ControlRequestClosedError("self-speculation fork superseded by actor tool call")
             if bstate is not None and bstate.active_close is not None:
@@ -1221,12 +1266,54 @@ class SnapshotForkRunner:
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
 
+        boundary_entry = self._actors.get(request_id) if used_exact_token_ids else None
+        close_yield_event: asyncio.Event | None = None
+        if (
+            boundary_entry is not None
+            and copied_prefix is not None
+            and (copied_prefix.active_close is not None or copied_prefix.last_close_end < 0)
+        ):
+            close_yield_event = asyncio.Event()
+            boundary_entry.boundary_waiters.add(close_yield_event)
+
         try:
-            async for chunk in iterator:
+            while True:
+                if close_yield_event is not None and _actor_closed_since_snapshot():
+                    if decoded:
+                        stopped_early = True
+                        break
+                    raise _ForkYieldedError(copied_prefix)
+                next_chunk_task = asyncio.create_task(iterator.__anext__())
+                if close_yield_event is not None:
+                    wait_yield_task = asyncio.create_task(close_yield_event.wait())
+                    try:
+                        done, _ = await asyncio.wait(
+                            (next_chunk_task, wait_yield_task),
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        if not wait_yield_task.done():
+                            wait_yield_task.cancel()
+                            await asyncio.gather(wait_yield_task, return_exceptions=True)
+                    if next_chunk_task not in done:
+                        if _actor_closed_since_snapshot():
+                            next_chunk_task.cancel()
+                            await asyncio.gather(next_chunk_task, return_exceptions=True)
+                            if decoded:
+                                stopped_early = True
+                                break
+                            raise _ForkYieldedError(copied_prefix)
+                        close_yield_event.clear()
+                try:
+                    chunk = await next_chunk_task
+                except StopAsyncIteration:
+                    break
                 if track_tc_prefix and chunk.token_ids:
                     fork_tc_ids.extend(chunk.token_ids)
+                closed_now = used_exact_token_ids and _actor_closed_since_snapshot()
                 if (
-                    branch_selector is not None
+                    not closed_now
+                    and branch_selector is not None
                     and not branch_selector.saturated
                     and not decoded
                     and chunk.token_ids
@@ -1285,11 +1372,6 @@ class SnapshotForkRunner:
                                 stopped_early = True
                                 break
                             raise ControlRequestClosedError("self-speculation fork superseded by actor tool call")
-                    if _actor_closed_since_snapshot():
-                        if decoded:
-                            stopped_early = True
-                            break
-                        raise ValueError("self-speculation pre-close fork yielded to reasoning close")
                 if first_chunk_ms is None:
                     first_chunk_ms = (time.perf_counter() - fork_built_at) * 1000
                 output_chunks += int(chunk.has_output)
@@ -1338,7 +1420,8 @@ class SnapshotForkRunner:
                             },
                         )
                         on_first_draft(early_draft)
-                    _finalize_secondary_branches(coerced_batch)
+                    if not closed_now:
+                        _finalize_secondary_branches(coerced_batch)
                     last_raw = newly_decoded[-1].raw or ""
                     buf = getattr(decoder, "buffer", "")
                     end_pos = buf.rfind(last_raw) if (last_raw and buf) else -1
@@ -1359,15 +1442,21 @@ class SnapshotForkRunner:
                     ):
                         stopped_early = True
                         break
-                if decoded and not stream_finished and (self.cache_policy != "required" or cache_read_tokens > 0):
+                if closed_now:
+                    if decoded:
+                        stopped_early = True
+                        break
+                    raise _ForkYieldedError(copied_prefix)
+                if decoded and (self.cache_policy != "required" or cache_read_tokens > 0):
                     if (
-                        (max_calls is not None and len(decoded) >= max_calls)
+                        stream_finished
+                        or (max_calls is not None and len(decoded) >= max_calls)
                         or decoded_tokens >= max_tokens
                         or _trailing_exited_tool_calls(
                             trailing_after_call, continuation.boundary, close_text, inner_prefix
                         )
                     ):
-                        stopped_early = True
+                        stopped_early = not stream_finished
                         break
             if not stopped_early:
                 tail_decoded = decoder.finish()
@@ -1386,18 +1475,21 @@ class SnapshotForkRunner:
                             if sig not in emitted_call_sigs:
                                 emitted_call_sigs.add(sig)
                                 on_tool_call(coerced)
-                    _finalize_secondary_branches(coerced_tail)
+                    if not (used_exact_token_ids and _actor_closed_since_snapshot()):
+                        _finalize_secondary_branches(coerced_tail)
         except BaseException:
             await _cancel_secondary_tasks()
             raise
         finally:
+            if boundary_entry is not None and close_yield_event is not None:
+                boundary_entry.boundary_waiters.discard(close_yield_event)
             close = getattr(iterator, "aclose", None)
             if close is not None:
                 await close()
 
         if not decoded:
             await _cancel_secondary_tasks()
-            raise ValueError("self-speculation fork produced no complete tool call")
+            raise _ForkEmptyError("self-speculation fork produced no complete tool call", copied_prefix)
         cache_evidence = verify_fork_cache(
             self.engine, self.cache_policy, reused_tokens=cache_read_tokens,
             prompt_tokens=context_budget.prompt_tokens if context_budget is not None else reported_prompt_tokens,
@@ -1863,75 +1955,77 @@ class SelfSpeculationControlPlane:
         if sig is None:
             return noop
         actor_id = str(actor_request_id or "").strip() or None
-        resolved_key = prefix_key if prefix_key is not None else self._prefix_cache_key(sig, actor_request_id=actor_id)
-        if resolved_key is not None and resolved_key in self._warmed_prefix_keys:
-            return noop
-        if resolved_key is not None:
-            ev = self._actor_sig_prefill.get(resolved_key)
-            if ev is not None and not ev.is_set():
-                try:
-                    await asyncio.wait_for(ev.wait(), timeout=timeout_s)
-                except asyncio.TimeoutError:
-                    pass
-                return noop
-        if actor_id is not None and actor_id not in self._closed_requests:
-            actor_entry = self.fork_runner._actors.get(actor_id)
-            if self.has_warm_conversation_root(payload):
-                if actor_entry is None:
-                    ctx_ev = self._actor_id_context.setdefault(actor_id, asyncio.Event())
-                    while len(self._actor_id_context) > MAX_INFLIGHT_ACTOR_REQUESTS:
-                        evicted_id = next(iter(self._actor_id_context))
-                        if evicted_id == actor_id:
-                            break
-                        self._signal_actor_id_context(evicted_id)
-                    try:
-                        await asyncio.wait_for(ctx_ev.wait(), timeout=timeout_s)
-                    except asyncio.TimeoutError:
-                        if self._actor_id_context.get(actor_id) is ctx_ev and not ctx_ev.is_set():
-                            self._signal_actor_id_context(actor_id)
-                    resolved_key = self._prefix_cache_key(sig, actor_request_id=actor_id)
-                    if resolved_key is None or resolved_key in self._warmed_prefix_keys:
-                        return noop
-            elif actor_entry is None or not actor_entry.prefill_ready:
-                id_ev = self._actor_id_prefill.setdefault(actor_id, asyncio.Event())
-                while len(self._actor_id_prefill) > MAX_INFLIGHT_ACTOR_REQUESTS:
-                    evicted_id = next(iter(self._actor_id_prefill))
-                    if evicted_id == actor_id:
-                        break
-                    self._signal_actor_id_prefill(evicted_id)
-                try:
-                    await asyncio.wait_for(id_ev.wait(), timeout=timeout_s)
-                except asyncio.TimeoutError:
-                    if self._actor_id_prefill.get(actor_id) is id_ev and not id_ev.is_set():
-                        self._signal_actor_id_prefill(actor_id)
-                resolved_key = self._prefix_cache_key(sig, actor_request_id=actor_id)
-                if resolved_key is None or resolved_key in self._warmed_prefix_keys:
+        deadline = time.perf_counter() + timeout_s
+        initial_key = prefix_key
+        waited_actor = False
+        while True:
+            resolved_key = (
+                initial_key
+                if initial_key is not None
+                else self._prefix_cache_key(sig, actor_request_id=actor_id)
+            )
+            initial_key = None
+            if resolved_key is not None:
+                if resolved_key in self._warmed_prefix_keys:
                     return noop
                 ev = self._actor_sig_prefill.get(resolved_key)
                 if ev is not None and not ev.is_set():
+                    remaining = deadline - time.perf_counter()
+                    if remaining <= 0:
+                        return noop
                     try:
-                        await asyncio.wait_for(ev.wait(), timeout=timeout_s)
+                        await asyncio.wait_for(ev.wait(), timeout=remaining)
                     except asyncio.TimeoutError:
-                        pass
-                    return noop
-        if resolved_key is None:
-            return noop
-        leader = asyncio.Event()
-        self._actor_sig_prefill[resolved_key] = leader
-        released = False
+                        return noop
+                    continue
+            if not waited_actor and actor_id is not None and actor_id not in self._closed_requests:
+                actor_entry = self.fork_runner._actors.get(actor_id)
+                warm_root = self.has_warm_conversation_root(payload)
+                needs_context = actor_entry is None or actor_entry.request is None
+                needs_prefill = (not warm_root) and (actor_entry is None or not actor_entry.prefill_ready)
+                if needs_context or needs_prefill:
+                    wait_table = self._actor_id_context if warm_root else self._actor_id_prefill
+                    signal_fn = self._signal_actor_id_context if warm_root else self._signal_actor_id_prefill
+                    wait_ev = wait_table.setdefault(actor_id, asyncio.Event())
+                    if not wait_ev.is_set():
+                        remaining = deadline - time.perf_counter()
+                        if remaining <= 0:
+                            return noop
+                        while len(wait_table) > MAX_INFLIGHT_ACTOR_REQUESTS:
+                            evicted_id = next(iter(wait_table))
+                            if evicted_id == actor_id:
+                                break
+                            signal_fn(evicted_id)
+                        try:
+                            await asyncio.wait_for(wait_ev.wait(), timeout=remaining)
+                        except asyncio.TimeoutError:
+                            if wait_table.get(actor_id) is wait_ev and not wait_ev.is_set():
+                                signal_fn(actor_id)
+                            return noop
+                        waited_actor = True
+                        continue
+                    waited_actor = True
+            # Synchronous unique producer registration with zero awaits after the final state check.
+            if resolved_key is None:
+                return noop
+            if resolved_key in self._warmed_prefix_keys or resolved_key in self._actor_sig_prefill:
+                return noop
+            leader = asyncio.Event()
+            self._actor_sig_prefill[resolved_key] = leader
+            released = False
 
-        def release(warmed: bool = False) -> None:
-            nonlocal released
-            if released:
-                return
-            released = True
-            if warmed:
-                self._mark_prefix_warm(resolved_key)
-            if self._actor_sig_prefill.get(resolved_key) is leader:
-                del self._actor_sig_prefill[resolved_key]
-            leader.set()
+            def release(warmed: bool = False) -> None:
+                nonlocal released
+                if released:
+                    return
+                released = True
+                if warmed:
+                    self._mark_prefix_warm(resolved_key)
+                if self._actor_sig_prefill.get(resolved_key) is leader:
+                    del self._actor_sig_prefill[resolved_key]
+                leader.set()
 
-        return release
+            return release
 
     def _encode_rendered_incremental(
         self,
@@ -2194,7 +2288,10 @@ class SelfSpeculationControlPlane:
             and state.pending_write is None
             and state.inflight_write is None
         ):
-            return _receipt_with_bundle_observation(state.last_submitted_receipt, combined), None
+            cached_receipt = _receipt_with_bundle_observation(state.last_submitted_receipt, combined)
+            if not wait:
+                cached_receipt = replace(cached_receipt, details={**dict(cached_receipt.details), "d3_async": True})
+            return cached_receipt, None
         async_receipt = (
             _receipt_with_bundle_observation(
                 DraftReceipt(
@@ -2840,7 +2937,6 @@ def install_self_speculation_routes(
 
                     step_payload = {**payload, "snapshot": {**base_snap, "attempt": attempt}}
                     after_tokens: int | None = None
-                    copied: _ForkPrefixVersion | None = None
                     try:
                         receipt = await control_plane.fork(
                             step_payload,
@@ -2851,7 +2947,7 @@ def install_self_speculation_routes(
                         raw_after = receipt.details.get("fork_after_tokens")
                         if isinstance(raw_after, int):
                             after_tokens = raw_after
-                        copied = runner.last_fork_prefix(req_id, attempt) or cur_prefix
+                        copied = _ForkPrefixVersion.from_mapping(receipt.details.get("fork_prefix"))
                         if copied is not None:
                             if copied.active_close is None and copied.last_close_end >= 0:
                                 covered_close_end = max(covered_close_end, copied.last_close_end)
@@ -2871,16 +2967,22 @@ def install_self_speculation_routes(
                                 "receipt": _serialize_receipt(receipt),
                             }) + b"\n"
                         )
+                        if copied is None and not runner.has_exact_prompt_ids(req_id):
+                            break
                     except ControlRequestClosedError:
                         break
+                    except _ForkYieldedError:
+                        # Yielded cleanly on reasoning close; loop immediately to pick up the post-close prefix.
+                        attempted_failed_prefix = None
+                    except _ForkEmptyError as err:
+                        attempted_failed_prefix = err.prefix
+                        if err.prefix is None and not runner.has_exact_prompt_ids(req_id):
+                            break
                     except ValueError:
-                        copied = runner.last_fork_prefix(req_id, attempt) or cur_prefix
-                        attempted_failed_prefix = copied
-                    snap_tokens = copied.token_count if copied is not None else cur_len
+                        attempted_failed_prefix = None
                     wait_after_len = max(
                         cur_len,
                         runner.actor_token_count(req_id) if after_tokens is None else after_tokens,
-                        snap_tokens * 2,
                     )
                     attempt += 1
                 queue.put_nowait(
