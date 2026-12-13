@@ -2659,7 +2659,7 @@ def install_self_speculation_routes(
                 checked_from = 0
                 last_len = 0
                 last_receipt: DraftReceipt | None = None
-                prev_primary_sig: tuple[bytes, ...] | None = None
+                seen_primary_sigs: set[tuple[bytes, ...]] = set()
                 converged = False
 
                 def _emit_secondary_ready(sec_attempt: int, sec_drafts: tuple[DraftRequest, ...]) -> None:
@@ -2719,7 +2719,7 @@ def install_self_speculation_routes(
                     active_after = bstate_after.active_close if bstate_after is not None else None
                     if active_after != active_close or close_end_after != close_end:
                         converged = False
-                        prev_primary_sig = None
+                        seen_primary_sigs.clear()
                     if active_after is None and close_end_after >= 0:
                         last_close_forked_end = close_end_after
                     checked_from = cur_len
@@ -2739,11 +2739,11 @@ def install_self_speculation_routes(
                                 break
                         cur_primary = tuple(primary_calls_by_attempt.get(attempt) or ())
                         if cur_primary:
-                            if prev_primary_sig is not None and cur_primary == prev_primary_sig:
+                            if cur_primary in seen_primary_sigs:
                                 converged = True
                             else:
                                 converged = False
-                                prev_primary_sig = cur_primary
+                                seen_primary_sigs.add(cur_primary)
                         queue.put_nowait(
                             json_dumps_bytes({
                                 "event": "attempt_done",
