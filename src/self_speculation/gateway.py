@@ -27,7 +27,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -75,19 +75,8 @@ TOOL_CALL_ID_HEX_LENGTH = 12
 FALLBACK_SPECIAL_TAGS = ("<tool_call>", "</tool_call>", "<think>", "</think>")
 ACTOR_REQUEST_ID_HEADER = "x-speculation-actor-id"
 BRANCH_COUNT_HEADER = "x-speculation-branches"
-BRANCH_GROUP_HEADER = "x-speculation-branch-group"
-BRANCH_INDEX_HEADER = "x-speculation-branch-index"
 HOP_BY_HOP_REQUEST_HEADERS = frozenset(
-    {
-        "host",
-        "content-length",
-        "transfer-encoding",
-        "content-encoding",
-        ACTOR_REQUEST_ID_HEADER,
-        BRANCH_COUNT_HEADER,
-        BRANCH_GROUP_HEADER,
-        BRANCH_INDEX_HEADER,
-    }
+    {"host", "content-length", "transfer-encoding", "content-encoding", ACTOR_REQUEST_ID_HEADER, BRANCH_COUNT_HEADER}
 )
 HOP_BY_HOP_RESPONSE_HEADERS = frozenset({"content-length", "transfer-encoding", "content-encoding"})
 
@@ -126,18 +115,15 @@ class GatewayConfig:
 
 @dataclass(slots=True)
 class _DrafterBranchGroup:
-    """Coalesced exact-logprob tree branching state addressed by logical (batch, slot)."""
+    """Coalesced exact-logprob tree branching state for concurrent identical-prefix drafters."""
 
     created_at: float
     prompt_ids: list[int]
     changed: asyncio.Condition
     primary_token_ids: list[int]
     branches: list[tuple[tuple[int, ...], str]]
-    primary_batch_id: str = ""
-    max_branches: int = DRAFTER_MAX_BRANCHES
-    primary_started: bool = False
-    unlabelled_claimed: int = 0
     primary_done: bool = False
+    next_branch: int = 0
     succeeded: bool = False
     failed: bool = False
 
@@ -604,12 +590,6 @@ def create_gateway_app(
             requested_branches = int(raw_branch_count) if raw_branch_count else 0
         except ValueError:
             requested_branches = 0
-        batch_group_id = (request.headers.get(BRANCH_GROUP_HEADER) or "").strip()
-        raw_branch_index = (request.headers.get(BRANCH_INDEX_HEADER) or "").strip()
-        try:
-            batch_branch_index: int | None = int(raw_branch_index) if raw_branch_index else None
-        except ValueError:
-            batch_branch_index = None
         kv_plan: dict[str, Any] | None = None
         raw_release_prefill = lambda _warmed=False: None
         prefill_released = False
@@ -621,24 +601,9 @@ def create_gateway_app(
             prefill_released = True
             raw_release_prefill(warmed)
 
-        def _remove_group_if_same(keys: Any, group: _DrafterBranchGroup | None) -> None:
-            if group is None:
-                return
-            for key in keys if isinstance(keys, list) else (keys,):
-                if key is not None and drafter_branch_groups.get(key) is group:
-                    drafter_branch_groups.pop(key, None)
-
-        async def _fail_unstarted_batch_placeholders(group_id: str, *, exclude_key: Any = None) -> None:
-            if not group_id:
-                return
-            stale = [
-                (k, g)
-                for k, g in list(drafter_branch_groups.items())
-                if not g.primary_started and g.primary_batch_id == group_id and k != exclude_key
-            ]
-            for k, g in stale:
-                _remove_group_if_same(k, g)
-                await g.fail()
+        def _remove_group_if_same(key: Any, group: _DrafterBranchGroup | None) -> None:
+            if group is not None and key is not None and drafter_branch_groups.get(key) is group:
+                drafter_branch_groups.pop(key, None)
 
         if (
             config.enable_kv_shared_drafter and is_chat and parsed_body is not None
@@ -646,57 +611,30 @@ def create_gateway_app(
         ):
             try:
                 prefix_sig = control_plane.prefix_signature(parsed_body)
-                prefix_ctx = control_plane.resolve_prefix_context(
-                    parsed_body, prefix_sig=prefix_sig, actor_request_id=actor_req_id
-                )
                 raw_release_prefill = await control_plane.acquire_prefix_prefill(
-                    parsed_body,
-                    timeout_s=config.prewarm_wait_s,
-                    prefix_sig=prefix_sig,
-                    actor_request_id=actor_req_id,
-                    prefix_key=prefix_ctx[0] if prefix_ctx is not None else None,
+                    parsed_body, timeout_s=config.prewarm_wait_s, prefix_sig=prefix_sig, actor_request_id=actor_req_id
                 )
-                prefix_ctx = control_plane.resolve_prefix_context(
-                    parsed_body, prefix_sig=prefix_sig, actor_request_id=actor_req_id
-                )
-                if actor_req_id is not None and prefix_ctx is None:
-                    # Explicit actor_req_id was not bound with thinking template; keep independent path rather than borrowing another actor's template.
-                    kv_plan = None
+                render = lambda m, t, kw: _apply_chat_template(tokenizer, m, t, tokenize=False, kwargs=dict(kw))
+                if control_plane.has_cached_prefix(prefix_sig):
+                    kv_plan = control_plane.plan_kv_shared_chat_request(
+                        parsed_body, render_prompt=render, encode_tokens=encode_draft, prefix_sig=prefix_sig
+                    )
                 else:
-                    render = lambda m, t, kw: _apply_chat_template(tokenizer, m, t, tokenize=False, kwargs=dict(kw))
-                    pinned_key = prefix_ctx[0] if prefix_ctx is not None else None
-                    if control_plane.has_cached_prefix(prefix_sig, prefix_key=pinned_key):
-                        kv_plan = control_plane.plan_kv_shared_chat_request(
-                            parsed_body,
-                            render_prompt=render,
-                            encode_tokens=encode_draft,
-                            prefix_sig=prefix_sig,
-                            prefix_context=prefix_ctx,
-                        )
-                    else:
-                        kv_plan = await asyncio.to_thread(
-                            control_plane.plan_kv_shared_chat_request,
-                            parsed_body,
-                            render_prompt=render,
-                            encode_tokens=encode_draft,
-                            prefix_sig=prefix_sig,
-                            prefix_context=prefix_ctx,
-                        )
+                    kv_plan = await asyncio.to_thread(
+                        control_plane.plan_kv_shared_chat_request,
+                        parsed_body,
+                        render_prompt=render,
+                        encode_tokens=encode_draft,
+                        prefix_sig=prefix_sig,
+                    )
             except Exception as exc:
                 emit({"event": "drafter_kv_shared_err", "error": f"{type(exc).__name__}: {exc}"})
                 kv_plan = None
             except BaseException:
                 _release_prefill(False)
-                if batch_group_id and batch_branch_index == 0:
-                    try:
-                        await asyncio.shield(_fail_unstarted_batch_placeholders(batch_group_id))
-                    except BaseException:
-                        pass
                 raise
             if kv_plan is None:
                 _release_prefill(False)
-                if batch_group_id and batch_branch_index == 0:
-                    await _fail_unstarted_batch_placeholders(batch_group_id)
 
         if kv_plan is not None and control_plane.fork_runner is not None:
             comp_body = dict(kv_plan["completion_body"])
@@ -726,232 +664,72 @@ def create_gateway_app(
                     for k in [k for k, g in drafter_branch_groups.items() if (now_mono - g.created_at) > DRAFTER_BRANCH_CACHE_TTL_S and g.primary_done]:
                         drafter_branch_groups.pop(k, None)
                     prompt_digest = hashlib.sha256(array("q", raw_prompt).tobytes()).digest()
-                    # Include generation compatibility parameters in the tree key so incompatible requests never share a tree.
-                    batch_compat = (
-                        kv_plan["model"],
-                        kv_plan.get("decoder_prefix") or "",
-                        bool(parsed_body.get("parallel_tool_calls", True)),
-                        comp_body.get("max_tokens"),
-                    )
-                    base_group_key = (batch_compat, prompt_digest)
-                    needed_branches = (
-                        min(DRAFTER_MAX_BRANCHES, requested_branches - 1)
-                        if requested_branches > 1
-                        else DRAFTER_MAX_BRANCHES
-                    )
-                    labelled_slot = bool(batch_group_id and batch_branch_index is not None)
-                    batch_scoped_key = (base_group_key, "batch", batch_group_id) if labelled_slot else base_group_key
-
-                    def _drop_if_failed(key: Any) -> _DrafterBranchGroup | None:
-                        grp = drafter_branch_groups.get(key)
-                        if grp is not None and grp.failed:
-                            _remove_group_if_same(key, grp)
-                            return None
-                        return grp
-
-                    def _evict_group_overflow() -> None:
+                    group_key = (kv_plan["model"], prompt_digest, kv_plan.get("decoder_prefix") or "")
+                    existing_group = drafter_branch_groups.get(group_key)
+                    if existing_group is not None and existing_group.failed:
+                        _remove_group_if_same(group_key, existing_group)
+                        existing_group = None
+                    if existing_group is None:
+                        primary_group = _DrafterBranchGroup(
+                            created_at=now_mono,
+                            prompt_ids=list(raw_prompt),
+                            changed=asyncio.Condition(),
+                            primary_token_ids=[],
+                            branches=[],
+                        )
+                        drafter_branch_groups[group_key] = primary_group
                         while len(drafter_branch_groups) > DRAFTER_MAX_BRANCH_GROUPS:
                             drafter_branch_groups.pop(next(iter(drafter_branch_groups)))
-
-                    def _start_primary(target_group: _DrafterBranchGroup, target_keys: list[Any]) -> None:
-                        nonlocal primary_group, group_key, branch_mode
-                        target_group.prompt_ids = list(raw_prompt)
-                        target_group.primary_started = True
-                        target_group.max_branches = max(target_group.max_branches, needed_branches)
-                        primary_group = target_group
-                        group_key = target_keys
                         comp_body["temperature"] = 0.0
                         comp_body["logprobs"] = DRAFTER_BRANCH_TOP_LOGPROBS
                         comp_body["return_token_ids"] = True
                         comp_body["return_tokens_as_token_ids"] = True
                         branch_mode = "primary"
-
-                    if labelled_slot:
-                        assert batch_branch_index is not None
-                        own_group = _drop_if_failed(batch_scoped_key)
-                        shared_group = _drop_if_failed(base_group_key)
-                        if batch_branch_index == 0:
-                            await _fail_unstarted_batch_placeholders(batch_group_id, exclude_key=batch_scoped_key)
-                            if own_group is not None and not own_group.primary_started:
-                                registered_keys = [batch_scoped_key]
-                                if shared_group is None:
-                                    drafter_branch_groups[base_group_key] = own_group
-                                    registered_keys.append(base_group_key)
-                                    _evict_group_overflow()
-                                _start_primary(own_group, registered_keys)
-                                await own_group.notify()
-                            elif own_group is None:
-                                new_group = _DrafterBranchGroup(
-                                    created_at=now_mono,
-                                    prompt_ids=list(raw_prompt),
-                                    changed=asyncio.Condition(),
-                                    primary_token_ids=[],
-                                    branches=[],
-                                    primary_batch_id=batch_group_id,
-                                    max_branches=needed_branches,
-                                    primary_started=True,
-                                )
-                                registered_keys = [batch_scoped_key]
-                                drafter_branch_groups[batch_scoped_key] = new_group
-                                if shared_group is None:
-                                    drafter_branch_groups[base_group_key] = new_group
-                                    registered_keys.append(base_group_key)
-                                _evict_group_overflow()
-                                _start_primary(new_group, registered_keys)
-                            else:
-                                # Duplicate slot 0 for a batch whose primary already started runs independently.
-                                _release_prefill(False)
-                                branch_mode = "independent"
-                        else:
-                            # Logical position k >= 1 always addresses alternative index k - 1 for matching content only.
-                            target_idx = batch_branch_index - 1
-                            _release_prefill(False)
-                            wait_group = own_group
-                            batch_mismatched = False
-                            if wait_group is None:
-                                if (
-                                    shared_group is not None
-                                    and shared_group.primary_started
-                                    and (
-                                        shared_group.primary_batch_id == batch_group_id
-                                        or (shared_group.max_branches >= needed_branches and target_idx < shared_group.max_branches)
-                                    )
-                                ):
-                                    wait_group = shared_group
-                                elif any(
-                                    g.primary_started and not g.failed and g.primary_batch_id == batch_group_id
-                                    for g in drafter_branch_groups.values()
-                                ):
-                                    batch_mismatched = True
-                                else:
-                                    # Wait on this content-bound batch placeholder so arrival order cannot make slot > 0 become primary.
-                                    wait_group = _DrafterBranchGroup(
-                                        created_at=now_mono,
-                                        prompt_ids=list(raw_prompt),
-                                        changed=asyncio.Condition(),
-                                        primary_token_ids=[],
-                                        branches=[],
-                                        primary_batch_id=batch_group_id,
-                                        max_branches=needed_branches,
-                                        primary_started=False,
-                                    )
-                                    drafter_branch_groups[batch_scoped_key] = wait_group
-                                    _evict_group_overflow()
-                            branch_entry: tuple[tuple[int, ...], str] | None = None
-                            if wait_group is not None and not batch_mismatched:
-                                now_wait = time.perf_counter()
-                                arrival_deadline = now_wait + max(config.prewarm_wait_s, 0.0)
-                                deadline = now_wait + config.fork_timeout_s
-                                async with wait_group.changed:
-                                    while target_idx >= len(wait_group.branches) and not wait_group.primary_done:
-                                        now_loop = time.perf_counter()
-                                        limit = deadline if wait_group.primary_started else min(deadline, arrival_deadline)
-                                        remaining = limit - now_loop
-                                        if remaining <= 0:
-                                            if not wait_group.primary_started and not wait_group.primary_done:
-                                                _remove_group_if_same(batch_scoped_key, wait_group)
-                                                wait_group.failed = True
-                                                wait_group.primary_done = True
-                                                wait_group.changed.notify_all()
-                                            break
-                                        try:
-                                            await asyncio.wait_for(wait_group.changed.wait(), timeout=remaining)
-                                        except asyncio.TimeoutError:
-                                            if not wait_group.primary_started and not wait_group.primary_done:
-                                                _remove_group_if_same(batch_scoped_key, wait_group)
-                                                wait_group.failed = True
-                                                wait_group.primary_done = True
-                                                wait_group.changed.notify_all()
-                                            break
-                                    if target_idx < len(wait_group.branches):
-                                        branch_entry = wait_group.branches[target_idx]
-                            if branch_entry is not None and wait_group is not None:
-                                prefix_toks, _alt_text = branch_entry
-                                comp_body["prompt"] = [*wait_group.prompt_ids, *prefix_toks]
-                                comp_body["temperature"] = 0.0
-                                _apply_close_stop()
-                                branch_seed_text = tokenizer.decode(list(prefix_toks), skip_special_tokens=False)
-                                branch_mode = f"branch_{target_idx}"
-                            elif (
-                                wait_group is not None
-                                and not batch_mismatched
-                                and wait_group.primary_done
-                                and not wait_group.failed
-                                and target_idx < wait_group.max_branches
-                            ):
-                                # Confirmed exhaustion within the covered branch limit (distinct from uncovered slots).
-                                skip_mode = "skipped_empty" if not wait_group.branches else "skipped_exhausted"
-                                async def empty_branch_stream():
-                                    chat_id = f"chatcmpl-kv-{uuid.uuid4().hex[:CHAT_COMPLETION_ID_HEX_LENGTH]}"
-                                    yield _sse_frame(chat_id, int(time.time()), kv_plan["model"], [{"index": 0, "delta": {}, "finish_reason": "stop"}])
-                                    yield b"data: [DONE]\n\n"
-                                    emit({
-                                        "event": "drafter_kv_shared", "cache_mode": kv_plan["cache_mode"],
-                                        "branch_mode": skip_mode,
-                                        "branch_group": batch_group_id,
-                                        "ttft_ms": None,
-                                        "total_ms": round((time.perf_counter() - t_start) * 1000, 2), "calls": 0,
-                                        "early_stop": True, "single_call": True,
-                                    })
-                                owned_by_stream = True
-                                return StreamingResponse(empty_branch_stream(), status_code=200, media_type="text/event-stream")
-                            # Uncovered slot (target_idx >= max_branches) or timed-out/failed primary falls through to independent.
                     else:
-                        existing_group = _drop_if_failed(base_group_key)
-                        if existing_group is None:
-                            new_group = _DrafterBranchGroup(
-                                created_at=now_mono,
-                                prompt_ids=list(raw_prompt),
-                                changed=asyncio.Condition(),
-                                primary_token_ids=[],
-                                branches=[],
-                                primary_batch_id="",
-                                max_branches=needed_branches,
-                                primary_started=True,
-                            )
-                            drafter_branch_groups[base_group_key] = new_group
-                            _evict_group_overflow()
-                            _start_primary(new_group, [base_group_key])
-                        else:
-                            _release_prefill(False)
-                            b_idx: int | None = None
-                            branch_entry = None
-                            deadline = time.perf_counter() + config.fork_timeout_s
-                            async with existing_group.changed:
-                                while existing_group.unlabelled_claimed >= len(existing_group.branches) and not existing_group.primary_done:
-                                    remaining = deadline - time.perf_counter()
-                                    if remaining <= 0:
-                                        break
-                                    try:
-                                        await asyncio.wait_for(existing_group.changed.wait(), timeout=remaining)
-                                    except asyncio.TimeoutError:
-                                        break
-                                if existing_group.unlabelled_claimed < len(existing_group.branches):
-                                    b_idx = existing_group.unlabelled_claimed
-                                    existing_group.unlabelled_claimed += 1
-                                    branch_entry = existing_group.branches[b_idx]
-                            if b_idx is not None and branch_entry is not None:
-                                prefix_toks, _alt_text = branch_entry
-                                comp_body["prompt"] = [*existing_group.prompt_ids, *prefix_toks]
-                                comp_body["temperature"] = 0.0
-                                _apply_close_stop()
-                                branch_seed_text = tokenizer.decode(list(prefix_toks), skip_special_tokens=False)
-                                branch_mode = f"branch_{b_idx}"
-                            elif existing_group.primary_done and not existing_group.failed:
-                                skip_mode = "skipped_empty" if not existing_group.branches else "skipped_exhausted"
-                                async def empty_branch_stream():
-                                    chat_id = f"chatcmpl-kv-{uuid.uuid4().hex[:CHAT_COMPLETION_ID_HEX_LENGTH]}"
-                                    yield _sse_frame(chat_id, int(time.time()), kv_plan["model"], [{"index": 0, "delta": {}, "finish_reason": "stop"}])
-                                    yield b"data: [DONE]\n\n"
-                                    emit({
-                                        "event": "drafter_kv_shared", "cache_mode": kv_plan["cache_mode"],
-                                        "branch_mode": skip_mode,
-                                        "ttft_ms": None,
-                                        "total_ms": round((time.perf_counter() - t_start) * 1000, 2), "calls": 0,
-                                        "early_stop": True, "single_call": True,
-                                    })
-                                owned_by_stream = True
-                                return StreamingResponse(empty_branch_stream(), status_code=200, media_type="text/event-stream")
+                        # Release any prefill gate before waiting so siblings can never deadlock on primary.
+                        _release_prefill(False)
+                        b_idx: int | None = None
+                        branch_entry: tuple[tuple[int, ...], str] | None = None
+                        deadline = time.perf_counter() + config.fork_timeout_s
+                        async with existing_group.changed:
+                            while existing_group.next_branch >= len(existing_group.branches) and not existing_group.primary_done:
+                                remaining = deadline - time.perf_counter()
+                                if remaining <= 0:
+                                    break
+                                try:
+                                    await asyncio.wait_for(existing_group.changed.wait(), timeout=remaining)
+                                except asyncio.TimeoutError:
+                                    break
+                            if existing_group.next_branch < len(existing_group.branches):
+                                b_idx = existing_group.next_branch
+                                existing_group.next_branch += 1
+                                branch_entry = existing_group.branches[b_idx]
+                        if b_idx is not None and branch_entry is not None:
+                            prefix_toks, _alt_text = branch_entry
+                            comp_body["prompt"] = [*existing_group.prompt_ids, *prefix_toks]
+                            comp_body["temperature"] = 0.0
+                            _apply_close_stop()
+                            branch_seed_text = tokenizer.decode(list(prefix_toks), skip_special_tokens=False)
+                            branch_mode = f"branch_{b_idx}"
+                        elif (
+                            existing_group.primary_done
+                            and not existing_group.failed
+                            and (not existing_group.branches or float(comp_body.get("temperature") or 0.0) == 0.0)
+                        ):
+                            skip_mode = "skipped_empty" if not existing_group.branches else "skipped_exhausted"
+                            async def empty_branch_stream():
+                                chat_id = f"chatcmpl-kv-{uuid.uuid4().hex[:CHAT_COMPLETION_ID_HEX_LENGTH]}"
+                                yield _sse_frame(chat_id, int(time.time()), kv_plan["model"], [{"index": 0, "delta": {}, "finish_reason": "stop"}])
+                                yield b"data: [DONE]\n\n"
+                                emit({
+                                    "event": "drafter_kv_shared", "cache_mode": kv_plan["cache_mode"],
+                                    "branch_mode": skip_mode,
+                                    "ttft_ms": None,
+                                    "total_ms": round((time.perf_counter() - t_start) * 1000, 2), "calls": 0,
+                                    "early_stop": True, "single_call": True,
+                                })
+                            owned_by_stream = True
+                            return StreamingResponse(empty_branch_stream(), status_code=200, media_type="text/event-stream")
 
                 comp_req = client.build_request(
                     "POST", OPENAI_API_PREFIX + "/completions",
@@ -1023,7 +801,7 @@ def create_gateway_app(
                         early_branches = 0
                         primary_delivered = False
                         stream_completed = False
-                        branch_limit = stream_group.max_branches if stream_group is not None else DRAFTER_MAX_BRANCHES
+                        branch_limit = min(DRAFTER_MAX_BRANCHES, requested_branches - 1) if requested_branches > 1 else DRAFTER_MAX_BRANCHES
                         branch_selector = (
                             StreamingLogprobBranchSelector(decode_single_token, limit=branch_limit, close_text=close_text)
                             if stream_group is not None

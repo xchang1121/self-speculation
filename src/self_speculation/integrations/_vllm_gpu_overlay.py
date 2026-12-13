@@ -393,26 +393,15 @@ class V2GPUOverlayEngine:
         store: Any,
         incoming_layout: tuple[tuple[tuple[object, ...], tuple[int, ...], tuple[int, ...], int], ...],
     ) -> bool:
-        """Settle dirty steps under the prior attribution before mutating store candidates, keeping unchanged slots."""
+        """Keep the resident slot if unchanged; otherwise settle old pending/steps before mutating."""
         slot = self._req_to_slot.get(request_id)
         if slot is None:
             return False
+        if self._slot_layout.get(slot) == incoming_layout:
+            return True
         if slot in self._slot_dirty:
             self.sync_request_to_store(request_id, store, release=False)
-        unchanged = self._slot_layout.get(slot) == incoming_layout
-        if unchanged:
-            state = store.get_request_state(request_id)
-            pend = state.pending if state is not None else None
-            if pend is not None:
-                self._initial_pending_meta[slot] = (
-                    int(pend.candidate_index),
-                    pend.candidate_id,
-                    tuple(pend.candidate_ids),
-                    tuple(pend.sources),
-                )
-                with torch.inference_mode():
-                    self._slot_state_gpu[slot, 4] = -1
-        return unchanged
+        return False
 
     def finish_bundle_update(self, request_id: str, store: Any) -> None:
         """Refresh a kept slot in place after store registration, or release it if unhostable."""
