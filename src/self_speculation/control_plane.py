@@ -1131,7 +1131,6 @@ class SnapshotForkRunner:
                                 superseded = (
                                     (bool(call_close_ids) and _find_subsequence(actor_tc_tail, call_close_ids) >= 0)
                                     or (common > 0 and fork_tc_ids[:common] != actor_tc_tail[:common])
-                                    or (len(actor_tc_tail) > len(fork_tc_ids))
                                 )
                             if superseded:
                                 if decoded:
