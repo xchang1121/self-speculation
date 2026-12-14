@@ -2663,7 +2663,7 @@ def install_self_speculation_routes(
                         break
                     if active_close is not None:
                         wake_seqs: tuple[tuple[int, ...], ...] = (active_close,)
-                        wait_min_len: int | None = last_len
+                        wait_min_len: int | None = last_len if attempt == 1 else None
                     elif woke_on_close:
                         wake_seqs = (*boundary_seqs, *open_seqs)
                         wait_min_len = None

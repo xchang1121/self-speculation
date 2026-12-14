@@ -601,6 +601,7 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
 
         async def _driver() -> None:
             await asyncio.wait_for(attempt1_done.wait(), timeout=1.0)
+            plane.append_actor_generated_token_ids("cad-1", [ord(c) for c in " still_thinking"])
             await asyncio.sleep(0.03)
             self.assertEqual(len(attempts_seen), 1)
             plane.append_actor_generated_token_ids("cad-1", [ord(c) for c in "</think>"])
@@ -737,7 +738,7 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         plane.fork_runner.token_decoder = lambda ids: "".join(chr(int(t)) for t in ids)
         app = FastAPI()
         install_self_speculation_routes(app, plane, prewarmed_context=True)
-        self._register_actor(plane, "ov-1", gen="plan1")
+        self._register_actor(plane, "ov-1", base="prompt\n", gen="plan1")
 
         async def _driver() -> None:
             await asyncio.wait_for(sec1_started.wait(), timeout=1.0)
