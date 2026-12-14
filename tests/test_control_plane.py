@@ -602,6 +602,9 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         async def _driver() -> None:
             await asyncio.wait_for(attempt1_done.wait(), timeout=1.0)
             plane.append_actor_generated_token_ids("cad-1", [ord(c) for c in " still_thinking"])
+            await asyncio.sleep(0.025)
+            self.assertEqual(len(attempts_seen), 1)
+            plane.append_actor_generated_token_ids("cad-1", [ord(c) for c in "\n\nnext_step"])
             deadline = asyncio.get_running_loop().time() + 1.0
             while len(attempts_seen) < 2 and asyncio.get_running_loop().time() < deadline:
                 await asyncio.sleep(0.005)
@@ -744,7 +747,7 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
 
         async def _driver() -> None:
             await asyncio.wait_for(sec1_started.wait(), timeout=1.0)
-            plane.append_actor_generated_token_ids("ov-1", [ord(c) for c in " plan2"])
+            plane.append_actor_generated_token_ids("ov-1", [ord(c) for c in "\n\nplan2"])
             # Attempt 2 must start immediately while attempt 1's secondary branch is still running.
             await asyncio.wait_for(attempt2_started.wait(), timeout=1.0)
             sec1_release.set()

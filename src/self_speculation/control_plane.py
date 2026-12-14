@@ -55,6 +55,7 @@ ACTOR_PROMPT_TAIL_TOKENS = 24
 ACTOR_PROMPT_TAIL_CHARS = 192
 CANDIDATE_ID_HASH_LENGTH = 16
 MAX_CACHED_BOUNDARIES = 64
+REASONING_PARAGRAPH_DELIMITERS = ("\n\n", ".\n\n", ":\n\n", "?\n\n", "!\n\n", ")\n\n", "`\n\n", '"\n\n')
 MAX_CACHED_TOKEN_SEQUENCES = 256
 MAX_CACHED_TOKEN_TEXTS = 65536
 DEFAULT_MAX_GENERATED_TOKENS = 131072
@@ -469,6 +470,15 @@ class SnapshotForkRunner:
                 ids = await self._cached_tokenize(env.close)
                 if ids and ids not in seqs:
                     seqs.append(ids)
+        return tuple(seqs)
+
+    async def reasoning_step_sequences(self) -> tuple[tuple[int, ...], ...]:
+        """Return token sequences representing structural paragraph boundaries inside reasoning."""
+        seqs: list[tuple[int, ...]] = []
+        for marker in REASONING_PARAGRAPH_DELIMITERS:
+            ids = await self._cached_tokenize(marker)
+            if ids and ids not in seqs:
+                seqs.append(ids)
         return tuple(seqs)
 
     def actor_reasoning_boundary_state(
@@ -2628,6 +2638,7 @@ def install_self_speculation_routes(
                 close_seqs = tuple(dict.fromkeys(close_ids for _, close_ids in envelope_seqs))
                 open_seqs = tuple(dict.fromkeys(open_ids for open_ids, _ in envelope_seqs))
                 boundary_seqs = await runner.tool_boundary_sequences(payload)
+                step_seqs = await runner.reasoning_step_sequences()
                 woke_on_close = False
                 checked_from = 0
                 last_len = 0
@@ -2655,41 +2666,48 @@ def install_self_speculation_routes(
                     )
 
                 while True:
-                    active_close, _, outside_before = runner.actor_reasoning_boundary_state(
+                    active_close, saw_close_before, outside_before = runner.actor_reasoning_boundary_state(
                         req_id, envelope_seqs, boundary_seqs
                     )
                     if outside_before:
                         break
-                    if active_close is not None:
-                        wake_seqs: tuple[tuple[int, ...], ...] = (active_close,)
-                        wait_min_len: int | None = last_len
-                    elif woke_on_close:
-                        wake_seqs = (*boundary_seqs, *open_seqs)
-                        wait_min_len = None
-                    elif attempt == 1:
-                        wake_seqs = (*boundary_seqs, *close_seqs)
-                        wait_min_len = last_len
-                    else:
-                        wake_seqs = (*boundary_seqs, *open_seqs)
-                        wait_min_len = last_len
-                    cur_len = await runner.wait_for_actor_tokens(
-                        req_id,
-                        wait_min_len,
-                        wait_s if attempt == 1 else None,
-                        wake_on_sequences=wake_seqs,
-                        wake_from=checked_from,
-                    )
-                    if cur_len is None:
-                        break
-                    active_after, saw_close, outside_boundary = runner.actor_reasoning_boundary_state(
-                        req_id, envelope_seqs, boundary_seqs
-                    )
-                    if outside_boundary:
-                        break
-                    if active_after is not None:
-                        woke_on_close = False
-                    elif saw_close:
+                    if active_close is None and saw_close_before and not woke_on_close:
+                        cur_len = runner.actor_token_count(req_id)
                         woke_on_close = True
+                    else:
+                        if active_close is not None:
+                            woke_on_close = False
+                            wake_seqs: tuple[tuple[int, ...], ...] = (
+                                (active_close,) if attempt == 1 else (active_close, *step_seqs)
+                            )
+                            wait_min_len: int | None = last_len if attempt == 1 else None
+                        elif woke_on_close:
+                            wake_seqs = (*boundary_seqs, *open_seqs)
+                            wait_min_len = None
+                        elif attempt == 1:
+                            wake_seqs = (*boundary_seqs, *close_seqs)
+                            wait_min_len = last_len
+                        else:
+                            wake_seqs = (*boundary_seqs, *open_seqs, *step_seqs)
+                            wait_min_len = None
+                        cur_len = await runner.wait_for_actor_tokens(
+                            req_id,
+                            wait_min_len,
+                            wait_s if attempt == 1 else None,
+                            wake_on_sequences=wake_seqs,
+                            wake_from=checked_from,
+                        )
+                        if cur_len is None:
+                            break
+                        active_after, saw_close, outside_boundary = runner.actor_reasoning_boundary_state(
+                            req_id, envelope_seqs, boundary_seqs
+                        )
+                        if outside_boundary:
+                            break
+                        if active_after is not None:
+                            woke_on_close = False
+                        elif saw_close:
+                            woke_on_close = True
                     checked_from = cur_len
                     step_payload = {**payload, "snapshot": {**base_snap, "attempt": attempt}}
                     after_tokens: int | None = None
@@ -2718,6 +2736,7 @@ def install_self_speculation_routes(
                     except ValueError:
                         pass
                     last_len = max(cur_len, runner.actor_token_count(req_id) if after_tokens is None else after_tokens)
+                    checked_from = max(checked_from, last_len)
                     attempt += 1
                 queue.put_nowait(
                     json_dumps_bytes({
