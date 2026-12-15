@@ -1,71 +1,126 @@
 # self-speculation
 
-`self-speculation` extracts the reusable inference mechanisms from
-[SPORK](https://github.com/baihuajun24/spork) into a small, engine-agnostic
-Python library:
+`self-speculation` 是一个面向工具调用推理加速的**引擎无关流式自投机与多源 D3 校验 Python 库**：
 
-1. fork one speculative continuation from a running streaming inference;
-2. decode that continuation into one or more structured tool calls;
-3. optionally return the decoded action to the main engine as draft tokens for
-   target-model verification (SPORK D3).
+1. **前缀复用的流式分支预测（`ForkController` / `SnapshotForkRunner`）**：从正在运行的主推理流（权威 `Actor` 流）派生投机续写分支，复用主请求已填充的 KV prefix cache（默认 `cache_policy="required"`）。
+2. **CoT 包络对齐与多格式增量解析（`ContinuationPlanner` / `ToolCallProfile`）**：锚定当前生成尾部识别未闭合推理包络并等待闭合，避免在开放思维段内逐 token 空转唤醒，并支持 9 类增量文本解析器与结构化 delta 解码。
+3. **多源统一控制面与边界 D3 验证（`SelfSpeculationControlPlane` / `BoundaryDraftStore`）**：将内部 D1 分支与外部候选源（`Drafter`、`PatternAware` 等）合并为同一请求作用域的原子 `DraftBundle`，在保留各源身份归因的前提下送入目标模型完成 suffix 验证。
 
-The authoritative main stream always continues independently. Forking, parsing,
-and draft feedback are replaceable components, so the same controller can be
-used with different serving engines and model-specific tool-call formats.
-Self-speculation always forks the authoritative Actor request. External
-Drafter or learned candidates may share its target-verification bundle, but
-their inference requests are never self-forked.
+当与动作侧运行时 [pi-speculative-action](https://github.com/xchang1121/pi-speculative-action) 协同时，`self-speculation` 严格承担推理侧候选生产与 token 级验证职责；沙箱隔离（ThinkFS / OverlayFS / `in_memory`）、eBPF 溯源与跨来源计算复用由动作侧透明计算缓存管理，两者生命周期互不耦合。
 
-See [the architecture guide](docs/architecture.md) for the complete D1/D3 data
-flow and failure semantics, and the [engine compatibility guide](docs/engines.md)
-for setup instructions and verified-injection support.
+> 设计借鉴与扩展说明：D1 流式分叉与 D3 目标验证的基本概念参考自 [SPORK](https://github.com/baihuajun24/spork)（[arXiv:2607.03333](https://arxiv.org/abs/2607.03333)）。在此基础上，本仓库将其重构为引擎无关架构，并重点新增了多引擎通用后端（vLLM RPC/HTTP、SGLang NGRAM、Transformers、`llama-cpp-python`）、多预测源原子捆绑与去重归因控制面、开放思维包络对齐与防误杀终止策略、模型协议 `Profile` 体系、强制 KV prefix cache 命中核验以及独立 Sidecar 网关服务。
 
-## What is included
+更多协议状态机、引擎兼容矩阵与部署细节见 [架构文档](docs/architecture.md)、[引擎兼容指南](docs/engines.md) 与 [vLLM 集成指南](docs/vllm.md)。
 
-- a dependency-free streaming engine protocol and normalized request/chunk
-  models;
-- concurrent main/fork orchestration with SPORK's first-output D1 trigger;
-- prefix and callback-based fork request builders;
-- structured-delta decoding plus nine built-in text parser branches;
-- adapters for arbitrary callbacks, OpenAI-compatible servers, native vLLM,
-  Transformers, and `llama-cpp-python` generation;
-- portable callback/HTTP draft feedback, an agent-facing control plane, ordered
-  multi-source draft bundles, and a request-scoped boundary store;
-- verified D3 integrations for vLLM, Transformers, SGLang NGRAM, and
-  `llama-cpp-python`;
-- typed lifecycle events, best-effort acceleration failures, and strict modes.
+---
 
-Agent loops, tool execution, benchmark harnesses, datasets, and scheduling
-policy are intentionally out of scope.
+## 在基础 D1/D3 之上新增的核心能力
 
-## Install and run the demonstration
+### 1. 多源控制面与双身份归因（`SelfSpeculationControlPlane`）
 
-Python 3.10 or newer is required.
+- **统一候选捆绑**：[`SelfSpeculationControlPlane`](src/self_speculation/control_plane.py) 与 `CandidateBundleBuilder` 将内部 `SnapshotForkRunner` 产出的分支与外部预测器提交的工具调用按目标模型分词并合并为单一有序 `DraftBundle`。
+- **完整边界去重与不误杀一致分叉**：依据完整 draft 内容与边界去重（而非截断前缀）；合并等价 draft 时保留所有参与来源的 `candidate_ids`、`sources`、`action_identity` 与 logprob。对于正在生成且与主 `Actor` 流保持一致的 tool-call fork，在未出现分歧或闭合边界前不提前 `supersede`。
+- **预测身份与执行身份分离**：`action_identity` 显式区分 `predicted_action_id`（用于目标验证计数）与 `execution_action_id`（对应可无损覆盖动作执行），不会把多个独立预测错误折叠成单一执行 ID。
+
+### 2. 思维链包络对齐与自节奏控制（`ContinuationPlanner`）
+
+- **尾部锚定匹配**：[`ContinuationPlanner`](src/self_speculation/continuations.py) 仅锚定当前 assistant 生成尾部识别开放的推理包络并使用匹配的闭合标记，不会被对话历史中引用的同类标签误导，也不会重复输出已经生成的闭合标记；对于缺少文本闭合格式的加密/结构化推理块，直接拒绝文本伪造并要求原生 engine fork。
+- **开放思维段静止等待与终止边界**：在开放 thinking 包络内仅等待包络闭合或首轮界限，避免逐 token 空转唤醒；`SnapshotForkRunner` 消费至完整终止边界再构筑 draft，保证跨多个 Transport chunk 的并发工具调用保持完整批量。
+- **独立 `Sidecar` 网关（`self-speculation-gateway`）**：通过 `POST /self-speculation/candidates`、`POST /self-speculation/fork` 与 `POST /self-speculation/clear` 提供便携 FastAPI 控制面，围绕高熵 `Actor` 请求 ID 串行隔离并用 `clear` tombstone 阻止迟到 fork 重建已结束状态。
+
+### 3. 模型协议 `Profile` 绑定与多引擎验证闭环
+
+- **协议级 `ToolCallProfile`**：将解析器、格式化器、Prompt 渲染策略（如 `render_qwen_json_tool_prompt`）、探测前缀与分词器派生边界封装为单一配置单元，消除在调用点根据模型名临时猜测线格式的逻辑；`cache_policy="required"` 强制校验发动机返回正数 `num_cached_tokens`。
+- **严格可信验证反馈**：`DraftReceipt.accepted_token_count` 仅反映注册握手，`clear()` 返回的 `DraftVerificationOutcome` 才反映目标模型对每个 `candidate_id` 与 `sources` 的真实采纳/拒绝 token 数；清场前未能对齐的提案单列为 `unresolved_proposals`。
+
+---
+
+## 核心数据流
+
+```text
+  权威 Actor 推理流                        外部预测器
+    (主模型请求)                  (Drafter / PatternAware)
+         │                                     │
+         ▼                                     ▼
+  SnapshotForkRunner                 CandidateBundleBuilder
+   · Prefix/KV 缓存核验               · 目标分词对齐
+   · CoT 包络尾部匹配                 · 双身份归因保留
+   · 分歧前保留一致 fork                        │
+         │                                     │
+         └──────────────────┬──────────────────┘
+                            ▼
+              SelfSpeculationControlPlane
+               · 请求内原子有序 DraftBundle
+               · 完整 draft 去重与归因合并
+                            │
+                            ▼
+                 BoundaryDraftStore (D3)
+               · 目标模型后缀 Token 验证
+               · clear() 时精确统计步骤采纳
+```
+
+---
+
+## 安装与快速验证
+
+需要 Python `>= 3.10`：
 
 ```bash
 python -m pip install -e ".[test]"
+pytest -q tests
 python examples/d3_in_memory.py
 ```
 
-The example runs without an external model server. It demonstrates the full
-flow: first-output fork, streaming tool-call decode, request-scoped draft
-registration, boundary matching, one proposal, and cleanup.
+`examples/d3_in_memory.py` 无需外部推理服务即可在内存中跑通完整流程：首输出分叉、流式工具解析、边界注册、D3 候选匹配与状态清理。
 
-Optional dependencies are deliberately separated:
+可选依赖安装项（定义于 [pyproject.toml](pyproject.toml)）：
 
-| Extra | Install command | Purpose |
+| 依赖组 | 安装命令 | 用途 |
 | --- | --- | --- |
-| Core | `python -m pip install -e .` | custom/local engines and parsers |
-| HTTP | `python -m pip install -e ".[http]"` | OpenAI-compatible and HTTP feedback clients |
-| Server | `python -m pip install -e ".[server]"` | vLLM endpoint plugin routes |
-| Transformers | `python -m pip install -e ".[transformers]"` | native Transformers streaming and verified D3 |
-| llama.cpp Python | `python -m pip install -e ".[llama-cpp]"` | in-process llama.cpp streaming and verified D3 |
-| Development | `python -m pip install -e ".[test]"` | complete test suite |
+| 基础库 | `python -m pip install -e .` | 引擎抽象、增量解析器、包络规划 |
+| HTTP | `python -m pip install -e ".[http]"` | OpenAI 兼容 SSE 与 HTTP 控制反馈客户端 |
+| Server | `python -m pip install -e ".[server]"` | FastAPI 控制面与 vLLM 端点插件路由 |
+| Gateway | `python -m pip install -e ".[gateway]"` | 独立 `self-speculation-gateway` 代理进程 |
+| Transformers | `python -m pip install -e ".[transformers]"` | 进程内 Transformers 流式与 `num_matches` D3 注入 |
+| llama.cpp | `python -m pip install -e ".[llama-cpp]"` | 进程内 `llama-cpp-python` 流式与草稿注入 |
+| 开发测试 | `python -m pip install -e ".[test]"` | 全套 `pytest` / `unittest` 单元测试 |
 
-## Minimal streaming fork
+---
 
-This example uses a raw completion endpoint. The prompt must already use the
-served model's chat/tool template.
+## 引擎适配与协议支持
+
+### 推理引擎适配器
+
+| 引擎类型 | 适配器 | 能力说明 |
+| --- | --- | --- |
+| OpenAI 兼容 SSE | `OpenAICompatibleEngine` | 支持文本与 chat completions；结构化工具 delta |
+| vLLM 服务端 | `VLLMEngine` | 透传稳定外部请求 ID；支持 HTTP / Worker RPC D3 反馈 |
+| 进程内 vLLM | `VLLMNativeEngine` | 适配 `AsyncLLM` / `AsyncLLMEngine` 异步生成 |
+| SGLang | `SGLangEngine` | 透传稳定 `rid`；支持 NGRAM D3 插件路由 |
+| Transformers | `TransformersEngine` | 进程内流式推理与原生辅助解码 D3（`num_matches`） |
+| `llama-cpp-python` | `LlamaCppPythonEngine` | 进程内流式与草稿模型回调 D3 |
+| TGI / llama.cpp 服务端 | `TGIEngine` / `LlamaCppEngine` | 支持流式分叉预测（无外部 D3 token 注入 API） |
+| 自定义异步流 | `InferenceEngine` / `CallableEngine` | 实现异步 `stream(request) -> AsyncIterator[StreamChunk]` |
+
+### 解析器分支与内置模型 `Profile`
+
+`default_decoder("auto")` 优先解码结构化工具 delta，否则依次在增量文本解析器间匹配并锁定：`deepseek_dsml`、`deepseek_v3`、`qwen_xml`、`tagged_json`、`mistral_json`、`llama_json`、`pythonic`、`xlam_json` 与 `bare_json`。
+
+内置 `ToolCallProfile` 如下：
+
+| `Profile` ID | 解析/格式化分支 | 适用目标协议 |
+| --- | --- | --- |
+| `qwen3_tagged_json` | `tagged_json` | Qwen3 标签 JSON 格式 |
+| `qwen35_xml` | `qwen_xml` | Qwen3.5 至 Qwen3.9 原生 `tools=` XML |
+| `qwen35_tagged_json` | `tagged_json` | Qwen3.5 至 Qwen3.9（配合 `render_qwen_json_tool_prompt`） |
+| `deepseek_v4_dsml` | `deepseek_dsml` | DeepSeek V4 DSML（兼容限制见 [问题说明](docs/issues/deepseek-v4-d3-vllm-backport.md)） |
+| `tagged_json` | `tagged_json` | 通用 `<tool_call>` JSON 兼容格式 |
+
+> 使用 `qwen35_tagged_json` 时，主请求与所有 fork 均须通过 `render_qwen_json_tool_prompt(...)` 从同一原始 Prompt 渲染且不向原生模板传递 `tools=`，以保证 token 前缀完全一致并触发 KV 缓存复用。
+
+---
+
+## 最小流式分叉示例
 
 ```python
 import asyncio
@@ -91,7 +146,6 @@ async def main() -> None:
                 max_tokens=128,
                 temperature=0.0,
             ),
-            # The forced prefix is normally not repeated by the server.
             lambda: default_decoder(
                 "tagged_json",
                 initial_text="<tool_call>",
@@ -105,274 +159,18 @@ async def main() -> None:
             )
         )
 
-    print(result.main.content)  # authoritative model output
-    print(result.tool_calls)    # speculative fork prediction
+    print(result.main.content)  # 权威主模型输出
+    print(result.tool_calls)    # 投机分支预测调用
 
 
 asyncio.run(main())
 ```
 
-Use `ForkController.stream()` instead of `run()` when an application needs
-main chunks, fork chunks, completed calls, draft receipts, or failures as typed
-events in real time. A separate `fork_engine` can be supplied, although using
-the same prefix-caching engine is what enables SPORK's D1 cache reuse.
+---
 
-## Engine adapters
+## vLLM 插件与控制面路由部署
 
-| Engine family | Adapter | Notes |
-| --- | --- | --- |
-| Any sync or async iterable | `CallableEngine` | maps strings, dictionaries, or native chunks |
-| OpenAI-compatible SSE | `OpenAICompatibleEngine` | raw and chat completions; structured deltas |
-| vLLM server | `VLLMEngine` | also forwards stable external request IDs for D3 |
-| SGLang | `SGLangEngine` | forwards stable `rid`; optional NGRAM D3 plugin |
-| Hugging Face TGI | `TGIEngine` | streaming fork only; no external D3 injection API |
-| llama.cpp server | `LlamaCppEngine` | streaming fork only; no external D3 injection API |
-| In-process vLLM | `VLLMNativeEngine` | adapts `AsyncLLM`/`AsyncLLMEngine` generation |
-| In-process Transformers | `TransformersEngine` | native streaming; optional assisted-decoding D3 |
-| In-process llama.cpp | `LlamaCppPythonEngine` | native streaming; optional draft-model D3 |
-| Another runtime | `InferenceEngine` protocol | implement one async `stream(request)` method |
-
-An adapter normalizes each provider update into `StreamChunk`, keeping visible
-text, reasoning, token IDs, logprobs, structured tool deltas, and native data
-separate. Engine-specific request options remain available through
-`InferenceRequest.extra`.
-
-## Tool-call parser branches
-
-`default_decoder("auto")` tries the registered text branches in order and
-locks onto the first one that produces a call. Provider-native structured tool
-deltas are decoded directly and take precedence over text parsing.
-
-| Decoder name | Supported shape or markers |
-| --- | --- |
-| `deepseek_dsml` | DeepSeek DSML tool-call markup |
-| `deepseek_v3` | DeepSeek V3/R1 special-token function syntax |
-| `qwen_xml` | Qwen XML function and parameter elements |
-| `tagged_json` | Hermes/Qwen/SPORK JSON inside `<tool_call>` |
-| `mistral_json` | Mistral `[TOOL_CALLS]` JSON |
-| `llama_json` | Llama JSON after `<|python_tag|>` |
-| `pythonic` | Python-like function calls, parsed without executing code |
-| `xlam_json` | xLAM fenced, tagged, reasoning-prefixed, or bare JSON |
-| `bare_json` | a bare JSON object or list |
-
-Parsers are incremental: delimiters and JSON/XML fragments may cross arbitrary
-transport chunks. Registering another branch does not require changing the
-controller:
-
-```python
-registry = default_parser_registry()
-registry.register("my_format", MyStreamingParser)
-controller = ForkController(
-    engine,
-    fork_builder,
-    lambda: registry.decoder("my_format"),
-)
-```
-
-### Model protocol profiles
-
-A tool-call Profile binds the parser, Actor formatter, prompt-renderer strategy,
-probe prefix, boundary, and D1/D2/D3 declaration as one configuration unit.
-This avoids inferring a wire format from a model name at every call site. The
-built-in profiles are:
-
-| Profile | Parser / formatter | Intended Actor protocol |
-| --- | --- | --- |
-| `qwen3_tagged_json` | `tagged_json` | Qwen3 with SPORK/Hermes tagged JSON |
-| `qwen35_xml` | `qwen_xml` | Qwen3.5-Qwen3.9 native `tools=` XML |
-| `qwen35_tagged_json` | `tagged_json` | Qwen3.5-Qwen3.9 with the companion JSON prompt |
-| `deepseek_v4_dsml` | `deepseek_dsml` | DeepSeek V4 DSML |
-| `tagged_json` | `tagged_json` | Generic legacy tagged-JSON compatibility |
-
-```python
-from self_speculation import default_profile_registry
-
-profiles = default_profile_registry()
-resolution = profiles.resolve(
-    "auto",
-    model_name="Qwen/Qwen3.8-27B",
-)
-assert resolution.profile.profile_id == "qwen35_xml"
-```
-
-An explicit Profile always wins. Otherwise the resolver considers an explicit
-legacy format, chat-template markers, and model metadata. A supplied
-`actor_profile`, including `auto`, fails closed when it cannot be resolved;
-only legacy payloads that omit the field use the caller's legacy default.
-Applications can create
-a `ProfileRegistry` and register additional `ToolCallProfile` values without
-modifying the controller. `SnapshotForkRunner` accepts matching replaceable
-parser and formatter registries, plus a `prompt_renderers` mapping keyed by the
-Profile's renderer strategy, so a custom Profile does not require another core
-branch.
-
-The control plane receives provider-neutral tool calls and serializes them with
-the Actor Profile before tokenizing them with the Actor tokenizer. Candidate and
-fork payloads accept `actor_profile`; `format` / `draft_format` remain supported
-for older clients. Boundary token IDs are derived with the configured target
-tokenizer, and an empty tokenization is rejected before D3 registration.
-
-### Qwen3.5 / Qwen3.8 protocol selection
-
-Qwen3.5-family checkpoints may switch their native chat template to XML tool
-calls when `tools=` is supplied. Use `qwen_xml` when the authoritative Actor
-request follows that native format, or select the `qwen35_xml` Profile. To
-reproduce SPORK's paper-aligned tagged
-JSON protocol instead, render the Actor request and every fork from the same raw
-prompt with `render_qwen_json_tool_prompt`; the helper copies the messages,
-places compact OpenAI tool schemas in the system instruction, and deliberately
-does not pass `tools=` to the native template:
-
-```python
-from self_speculation import render_qwen_json_tool_prompt
-
-prompt = render_qwen_json_tool_prompt(
-    tokenizer,
-    messages,
-    tools,
-    enable_thinking=True,
-)
-```
-
-Use the resulting prompt with `qwen35_tagged_json`. Do not render
-only the fork this way while the Actor uses native XML: their token prefixes
-would differ, preventing exact KV-cache reuse. `is_qwen35_family` recognizes
-Qwen3.5 through Qwen3.9 deployment aliases when a launcher needs an explicit
-family check. For chat-shaped fork requests, register this renderer under
-`qwen_json_tools` in `SnapshotForkRunner.prompt_renderers`; selection fails
-closed if it is missing. Raw-prompt requests already carry the authoritative
-rendering and do not need that callback. Boundary token IDs remain
-tokenizer-derived rather than hardcoded.
-
-### DeepSeek V4 DSML
-
-Select `deepseek_v4_dsml` for a DeepSeek V4 Actor whose chat template emits
-DSML. The Profile uses `<｜DSML｜tool_calls>` as its textual boundary and the
-`deepseek_dsml` incremental parser/formatter. It supports multiple invokes,
-typed and nested JSON parameters, either attribute order/quote style, optional
-call IDs, and rejects duplicate or structurally incomplete parameters. The
-textual marker is stable configuration; its token IDs must still be derived and
-verified using the exact served DeepSeek tokenizer. D3 additionally requires an
-engine adapter capable of target-token verification. The tested DeepSeek V4
-vLLM backport currently registers DSML candidates but does not inject them into
-target decoding; see the
-[compatibility issue description](docs/issues/deepseek-v4-d3-vllm-backport.md).
-
-## D3 draft feedback
-
-Decoding a fork predicts an action batch, but it only accelerates main-model token
-generation when the engine verifies that prediction through its speculative
-decoding path. `ToolCallDraftBuilder` formats and tokenizes calls after their
-model-specific boundary; `DraftFeedback` atomically replaces the main request's
-ordered candidate set. A single prediction uses the same path as a set of one.
-
-| Feedback path | Intended use |
-| --- | --- |
-| `CallableDraftFeedback` | application callback or custom runtime |
-| `BoundaryDraftFeedback` + `BoundaryDraftStore` | in-process engines and testing |
-| `HTTPDraftFeedback` | portable request-scoped sidecar |
-| `SporkHTTPDraftFeedback` | compatibility with original SPORK HTTP routes |
-| `VLLMHTTPDraftFeedback` | remote vLLM endpoint plugin |
-| `VLLMCollectiveRPCDraftFeedback` | in-process vLLM worker RPC |
-| `SGLangHTTPDraftFeedback` | remote SGLang NGRAM plugin control plane |
-| `TransformersEngine` | in-process assisted-decoding candidate injection |
-| `LlamaCppPythonEngine` | in-process llama.cpp draft-model injection |
-
-The store excludes prompt history, matches single- or multi-token boundaries,
-checks any already-generated action prefix, and offers only the remaining
-suffix. A ranked bundle falls through to the next distinct action after target
-rejection; each candidate fires at most once. Incremental bundle replacement
-preserves already-fired identities. The target engine still verifies every
-proposed token, so disagreement falls back to ordinary target-model decoding.
-Each verifier step is retained with its candidate ID and proposed, accepted,
-and rejected token counts. Clearing a request returns this observed outcome;
-the portable HTTP adapters expose it as an optional `verification` object.
-An offer that cannot be reconciled before cleanup is reported separately as
-unresolved rather than being guessed as accepted or rejected.
-
-`DraftReceipt.accepted_token_count` belongs to the registration handshake and
-is not necessarily target-model acceptance. Use the clear-time verification
-outcome for policy tuning. Transformers reports its native `num_matches`
-callback directly; boundary-only integrations reconcile an offer from the next
-target sequence and keep a final unseen offer unresolved.
-
-The candidate builder, boundary store, snapshot fork, and Transformers adapter
-default to an action-draft cap of 28 tokens; explicit application and engine
-caps still take precedence. Production preserves the submitted candidate order
-and uses a fixed request-scoped cap. Real-model regression tests cover exact
-output preservation through the target verifier.
-
-### Agent-facing unified control plane
-
-`CandidateBundleBuilder` converts ranked concrete tool calls from any agent
-predictor with the target tokenizer. `SelfSpeculationControlPlane` combines
-that external bundle with an optional D1 `SnapshotForkRunner`, deduplicates
-identical complete drafts while merging provenance, and submits one ordered
-`DraftBundle` to the target verifier.
-
-The snapshot runner consumes the fork through its terminal stream boundary
-before constructing a draft, so structured or textual parallel calls arriving
-across multiple chunks remain one candidate rather than silently truncating to
-the first call. Bundle observations preserve every call index/ID/format plus
-candidate IDs, sources, proposal provenance, scores, timing, and logprobs for
-the action runtime that consumes the receipt.
-
-Before a textual fork is built, `ContinuationPlanner` matches the open CoT
-envelope in the rendered Actor prompt and uses that envelope's own closer. It
-also restores a hidden reasoning-to-content transition when an API exposes the
-two fields separately. Signed or otherwise structured reasoning without a
-matching text envelope is rejected; that path requires an engine-native fork
-which preserves the provider state instead of fabricating text.
-
-Prompt-side envelope detection is anchored to the active assistant-generation
-tail, so an unmatched tag quoted earlier in user or history text cannot select
-a closer. A closer already emitted in raw Actor output is never duplicated.
-
-The selected tool format also supplies a name-aligned probe prefix. JSON/XML
-schema text is forced through the character immediately before the tool name,
-so D2 confidence is measured from generated tool-name tokens rather than from
-framing such as a JSON `name` key. Probe receipts retain the attempt number and
-the exact Actor snapshot size used by an external retry scheduler.
-
-`SnapshotForkRunner` also defaults to `cache_policy="required"`. A declaration
-that prefix caching is enabled is not enough: the adapter must expose the
-fork's per-request cache-read token count and that count must be positive.
-Native vLLM reads `RequestOutput.num_cached_tokens`; vLLM and SGLang HTTP
-adapters request and normalize their usage reports. `prefer` and `off` remain
-available for experiments, but their receipts do not claim a verified hit.
-
-Its portable FastAPI routes are:
-
-| Route | Purpose |
-| --- | --- |
-| `POST /self-speculation/candidates` | replace the current external candidate set |
-| `POST /self-speculation/fork` | run one self-fork from a captured Actor snapshot |
-| `POST /self-speculation/clear` | fence late updates, return observed verification, and clear verifier state |
-
-All three operations use the same high-entropy Actor request ID. Candidate and
-fork work is serialized only within that ID; unrelated requests remain
-concurrent. Clear installs a bounded tombstone before waiting for in-flight
-work, so a late fork cannot recreate a closed request. See the
-[vLLM guide](docs/vllm.md#agent-sidecar-for-unified-candidates-and-self-fork)
-for complete wiring.
-
-Candidate-control version 2 may include `action_identity`. Its
-`predicted_action_id` is also the candidate ID used by target verification;
-`execution_action_id` separately identifies a lossless covering execution.
-The control plane validates this distinction and preserves all identities when
-equal token drafts merge, without using execution identity to collapse distinct
-Actor-visible predictions.
-
-Clear-time verification steps carry all merged `candidate_ids` and `sources`,
-not only the primary draft ID. Clients can therefore calibrate token acceptance
-for every contributing predictor without inferring attribution from bundle
-order or confusing registration with target acceptance.
-
-### vLLM quick start
-
-Install the package in the vLLM frontend and worker environments, then opt in
-to the paired endpoint/worker plugin and custom proposer. Both plugin entry
-points use the name `self_speculation`, so one allowlist value enables both:
+在 vLLM 前端与 Worker 环境中安装本包后，通过 `VLLM_PLUGINS=self_speculation` 同时启用端点与 Worker RPC 插件及边界提议器：
 
 ```bash
 export VLLM_PLUGINS=self_speculation
@@ -385,53 +183,24 @@ vllm serve YOUR_MODEL \
   }'
 ```
 
-The controller pairs `VLLMEngine` with `VLLMHTTPDraftFeedback`. See the
-[vLLM integration guide](docs/vllm.md) for complete client code, native-engine
-usage, model-format alignment, request-ID routing, security, and
-troubleshooting.
+控制面路由（由 `install_self_speculation_routes` 或 `self-speculation-gateway` 暴露，按请求 ID 隔离）：
 
-The `/self-speculation/*` routes affect inference execution. Keep them on a
-trusted network or protect them at a reverse proxy; do not assume that a vLLM
-API key covers plugin routes outside `/v1`.
+| 路由 | 职责 |
+| --- | --- |
+| `POST /self-speculation/candidates` | 原子替换外部候选集合并刷新 D3 提议束 |
+| `POST /self-speculation/fork` | 基于捕获的 `Actor` 快照发起前缀复用分叉 |
+| `POST /self-speculation/clear` | 隔离迟到更新、返回步骤级验证统计并清理请求状态 |
 
-## Development
+`/self-speculation/*` 属于影响推理执行的管理端点，请部署在受信任内网或反向代理鉴权保护之后，切勿假定 `/v1` API key 校验覆盖插件自定义路径；完整部署与排障参见 [docs/vllm.md](docs/vllm.md#agent-sidecar-for-unified-candidates-and-self-fork)。
+
+---
+
+## 开发测试与许可
 
 ```bash
-python -m unittest discover -s tests -v
+pytest -q tests
 python -m compileall -q src examples tests
 python examples/d3_in_memory.py
 ```
 
-The test suite covers controller concurrency, losing-fork cancellation and cleanup, every parser family,
-all engine adapters, draft formatting/feedback/storage, vLLM proposal routing,
-Transformers candidate verification, llama.cpp draft callbacks, SGLang NGRAM
-hooks, worker RPC, and HTTP endpoints.
-
-## Relationship to SPORK
-
-This repository is a focused reorganization of
-**SPORK: Self-Speculative Forking to Accelerate Agentic LLM Inference**. The
-D1/D3 design, upstream MIT license, and pre-refactor Git history are retained
-and attributed.
-
-- Original SPORK repository: <https://github.com/baihuajun24/spork>
-- Starting fork: <https://github.com/xchang1121/spork>
-- Paper: <https://arxiv.org/abs/2607.03333>
-- Additional attribution: [NOTICE.md](NOTICE.md)
-
-If this work contributes to research results, cite the SPORK paper:
-
-```bibtex
-@misc{bai2026spork,
-  title         = {SPORK: Self-Speculative Forking to Accelerate Agentic LLM Inference},
-  author        = {Bai, Huajun and Lv, Weiwei and Zheng, Huichuan and Lu, Youyou and Shu, Jiwu},
-  year          = {2026},
-  eprint        = {2607.03333},
-  archivePrefix = {arXiv},
-  primaryClass  = {cs.DC}
-}
-```
-
-## License
-
-MIT. See [LICENSE](LICENSE).
+采用 MIT 许可证开源（见 [LICENSE](LICENSE)；上游原始版权与来源说明保留于 [NOTICE.md](NOTICE.md)）。
