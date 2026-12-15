@@ -679,7 +679,7 @@ class DeviceOverlayEngine:
         inject_window: int,
         resync_anchor: int,
     ) -> None:
-        if self._kernel_verified:
+        if self._kernel_verified and self.device.type == "cuda":
             cache_key = (
                 is_single,
                 result.dtype,
@@ -692,38 +692,41 @@ class DeviceOverlayEngine:
             cached = self._compiled_cache.get(cache_key)
             if cached is not None:
                 run_fn, func, pmeta = cached
-                run_fn(
-                    n,
-                    1,
-                    1,
-                    int(self._stream_fn(self._dev_index)),
-                    func,
-                    pmeta,
-                    None,
-                    None,
-                    None,
-                    b_ptr,
-                    s_ptr,
-                    slot_ptr,
-                    single_b,
-                    single_s,
-                    single_slot,
-                    tokens_buf,
-                    tok_stride0,
-                    total_len_buf,
-                    result,
-                    res_stride0,
-                    self._cand_meta_gpu,
-                    self.bound_pool,
-                    self.draft_pool,
-                    self._slot_state_gpu,
-                    self.slot_pending_tokens,
-                    self.slot_step_log,
-                    width,
-                    inject_window,
-                    resync_anchor,
-                )
-                return
+                try:
+                    run_fn(
+                        n,
+                        1,
+                        1,
+                        int(self._stream_fn(self._dev_index)),
+                        func,
+                        pmeta,
+                        None,
+                        None,
+                        None,
+                        b_ptr,
+                        s_ptr,
+                        slot_ptr,
+                        single_b,
+                        single_s,
+                        single_slot,
+                        tokens_buf,
+                        tok_stride0,
+                        total_len_buf,
+                        result,
+                        res_stride0,
+                        self._cand_meta_gpu,
+                        self.bound_pool,
+                        self.draft_pool,
+                        self._slot_state_gpu,
+                        self.slot_pending_tokens,
+                        self.slot_step_log,
+                        width,
+                        inject_window,
+                        resync_anchor,
+                    )
+                    return
+                except TypeError:
+                    self._compiled_cache.pop(cache_key, None)
 
         compiled = _boundary_overlay_kernel[(n,)](
             b_ptr,
@@ -758,7 +761,8 @@ class DeviceOverlayEngine:
             num_warps=1,
         )
         if (
-            compiled is not None
+            self.device.type == "cuda"
+            and compiled is not None
             and hasattr(compiled, "_init_handles")
             and hasattr(compiled, "run")
             and hasattr(compiled, "function")

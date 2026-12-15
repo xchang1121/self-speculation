@@ -221,6 +221,7 @@ _DEFAULT_WORKER_TARGETS: tuple[tuple[str, str], ...] = (
 _DEFAULT_RUNNER_TARGETS: tuple[tuple[str, str], ...] = (
     ("vllm.v1.worker.gpu_model_runner", "GPUModelRunner"),
     ("vllm.v1.worker.gpu.model_runner", "GPUModelRunner"),
+    ("vllm_ascend.worker.v1.model_runner", "NPUModelRunner"),
     ("vllm_ascend.worker.model_runner_v1", "NPUModelRunner"),
     ("vllm_ascend.worker.v2.model_runner", "NPUModelRunner"),
     ("vllm_ascend.worker.model_runner", "NPUModelRunner"),
@@ -1247,7 +1248,7 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
                 updated[index] = list(tokens)
             return updated, True
         shape = getattr(value, "shape", None)
-        if shape is not None and len(shape) == 2 and int(shape[0]) == batch_size:
+        if shape is not None and len(shape) == 2 and int(shape[0]) >= batch_size:
             width = min(self.k, int(shape[1]))
             if width <= 0:
                 return value, False
@@ -1338,7 +1339,7 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
             return result
         shape = getattr(result, "shape", None)
         batch_size = len(request_ids)
-        if shape is None or len(shape) != 2 or int(shape[0]) != batch_size:
+        if shape is None or len(shape) != 2 or int(shape[0]) < batch_size:
             return result
         width = min(self.k, int(shape[1]))
         if width <= 0:
