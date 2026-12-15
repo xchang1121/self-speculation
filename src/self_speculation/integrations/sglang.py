@@ -128,15 +128,16 @@ def _prepare_draft_tokens(original: Callable[..., Any], worker: Any, batch: Any)
                             resolved.append((request, payload))
         for request, payload in resolved:
             store.register_bundle(_control_bundle(payload, prompt_token_count=len(request.origin_input_ids)))
-    if not store.has_active_requests:
+    if not store._requests:
         return original_result
     draft_token_num = int(worker.draft_token_num)
+    req_dict = store._requests
     batch_items: list[tuple[int, str, Sequence[int], int, int]] = []
     for index, request in enumerate(requests):
         if not (raw_id := getattr(request, "rid", None)):
             continue
         request_id = raw_id if isinstance(raw_id, str) else str(raw_id)
-        if not store.has_request(request_id):
+        if request_id not in req_dict:
             continue
         prompt_len = len(request.origin_input_ids)
         prev = _previous_tokens(worker, batch, index)

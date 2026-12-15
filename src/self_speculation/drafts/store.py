@@ -6,6 +6,11 @@ import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
+try:
+    import numpy as _np
+except ImportError:  # pragma: no cover - optional fast path
+    _np = None  # type: ignore[assignment]
+
 from .base import (
     DraftBundle,
     DraftReceipt,
@@ -33,11 +38,34 @@ def _last_subsequence(
     stop = offset + len(sequence) if end is None else end
     if not needle_len or stop - start < needle_len:
         return None
-    window = _slice_ints(sequence, start, stop, offset=offset)
-    win_len = len(window)
-    if win_len < needle_len:
-        return None
-    last_target, last_off = needle[-1], needle_len - 1
+    if _np is not None and isinstance(sequence, _np.ndarray):
+        lo, hi = start - offset, stop - offset
+        win = sequence[lo:hi]
+        win_len = int(win.shape[0])
+        if win_len < needle_len:
+            return None
+        last_off = needle_len - 1
+        last_target = needle[last_off]
+        if win_len >= 16:
+            hits = _np.flatnonzero(win[last_off:] == last_target)
+            if hits.size == 0:
+                return None
+            if last_off == 0:
+                return start + int(hits[-1])
+            prefix_list = list(needle[:last_off])
+            for idx in range(int(hits.size) - 1, -1, -1):
+                rel = int(hits[idx])
+                if win[rel : rel + last_off].tolist() == prefix_list:
+                    return start + rel
+            return None
+        window = win.tolist()
+    else:
+        window = _slice_ints(sequence, start, stop, offset=offset)
+        win_len = len(window)
+        if win_len < needle_len:
+            return None
+        last_off = needle_len - 1
+        last_target = needle[last_off]
     for rel in range(win_len - needle_len, -1, -1):
         if window[rel + last_off] == last_target and (
             last_off == 0 or all(window[rel + k] == needle[k] for k in range(last_off))
@@ -52,6 +80,8 @@ def _common_prefix_slice(
     limit = min(length, len(candidate))
     if limit <= 0:
         return 0
+    if limit == 1 and isinstance(sequence, (list, tuple)):
+        return 1 if sequence[start - offset] == candidate[0] else 0
     window = _slice_ints(sequence, start, start + limit, offset=offset)
     matched = 0
     while matched < limit and window[matched] == candidate[matched]:
@@ -555,9 +585,10 @@ class BoundaryDraftStore:
 
     def offer_sliced_batch(
         self,
-        items: Sequence[tuple[int, str, Sequence[int], int, int, int, Sequence[int]]],
+        items: Sequence[tuple[int, str, Sequence[int], int, int, int, Any]],
         *,
         max_tokens: int | None = None,
+        fallback_matrix: Any = None,
     ) -> list[tuple[int, DraftProposal]]:
         """Offer from host-copied slices, falling back to full sequences if request state changed."""
         if not items or not self._requests:
@@ -566,7 +597,7 @@ class BoundaryDraftStore:
             raise ValueError("max_tokens must be positive")
         matched: list[tuple[int, DraftProposal]] = []
         with self._lock:
-            for row_index, request_id, sliced, seq_len, row_offset, expected_version, fallback_seq in items:
+            for row_index, request_id, sliced, seq_len, row_offset, expected_version, fallback_ref in items:
                 state = self._requests.get(request_id)
                 if state is None:
                     continue
@@ -577,8 +608,18 @@ class BoundaryDraftStore:
                     if row_offset <= req_lo:
                         proposal = self._offer_locked(request_id, sliced, seq_len, max_tokens, row_offset)
                     else:
+                        fallback_seq = (
+                            fallback_matrix[fallback_ref]
+                            if fallback_matrix is not None and isinstance(fallback_ref, int)
+                            else fallback_ref
+                        )
                         proposal = self._offer_locked(request_id, fallback_seq, seq_len, max_tokens, 0)
                 else:
+                    fallback_seq = (
+                        fallback_matrix[fallback_ref]
+                        if fallback_matrix is not None and isinstance(fallback_ref, int)
+                        else fallback_ref
+                    )
                     proposal = self._offer_locked(request_id, fallback_seq, seq_len, max_tokens, 0)
                 if proposal is not None:
                     matched.append((row_index, proposal))

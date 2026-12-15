@@ -7,6 +7,7 @@ the base package remains usable with other engines and on non-CUDA hosts.
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import inspect
 import os
 import threading
@@ -87,7 +88,7 @@ def _install_speculator_overlay(runner: Any, overlay: "VLLMBoundaryOverlay") -> 
     @wraps(original)
     def propose_with_overlay(*args: Any, **kwargs: Any) -> Any:
         result = original(*args, **kwargs)
-        if kwargs.get("dummy_run") or not overlay.store.has_active_requests:
+        if kwargs.get("dummy_run") or not overlay.store._requests:
             return result
         input_batch = (
             kwargs["input_batch"]
@@ -272,12 +273,22 @@ def _install_worker_rpc_on_class(worker_class: type[Any]) -> bool:
         if proposer is None or not hasattr(proposer, "register_draft_bundle"):
             return {"status": "skipped", "reason": "no_boundary_proposer"}
         try:
-            internal_request_id = _worker_request_id(
-                worker.model_runner, request_id
-            )
+            runner = worker.model_runner
+            internal_request_id: str | None = None
+            aliases = getattr(proposer, "_request_aliases", None)
+            if isinstance(aliases, Mapping):
+                cached_id = aliases.get(request_id)
+                if cached_id is not None:
+                    req_map = getattr(runner, "requests", None)
+                    if not isinstance(req_map, Mapping):
+                        req_map = getattr(getattr(runner, "req_states", None), "req_id_to_index", None)
+                    if isinstance(req_map, Mapping) and cached_id in req_map:
+                        internal_request_id = cached_id
+            if internal_request_id is None:
+                internal_request_id = _worker_request_id(runner, request_id)
             if prompt_token_count is None:
                 prompt_token_count = _worker_prompt_token_count(
-                    worker.model_runner, internal_request_id
+                    runner, internal_request_id
                 )
             return proposer.register_draft_bundle(
                 internal_request_id,
@@ -774,7 +785,7 @@ def _install_request_id_hook_on_class(runner_class: type[Any]) -> bool:
             setter(tuple(str(request_id) for request_id in request_ids))
         result = original(runner, *args, **kwargs)
         overlay = getattr(runner, _OVERLAY_ATTR, None)
-        if overlay is not None and overlay.store.has_active_requests:
+        if overlay is not None and overlay.store._requests:
             sampled = kwargs.get("sampled_token_ids")
             if sampled is None and len(args) > 1:
                 sampled = args[1]
@@ -898,51 +909,150 @@ class _VLLMDraftState:
         return asdict(self.store.snapshot())
 
 
+_STAGING_LOCK = threading.Lock()
+_STAGING_CACHE: dict[tuple[str, int, Any], "_OverlayStaging"] = {}
+_STAGING_MAX_ROWS = 64
+_STAGING_MAX_WIDTH = 32
+_STAGING_MAX_RAGGED = 512
+
+
+class _OverlayStaging:
+    """Reusable pinned CPU + device staging buffers for ``_apply_2d_overlay``."""
+
+    def __init__(self, torch_mod: Any, device: Any, dtype: Any) -> None:
+        self.torch = torch_mod
+        self.dtype = dtype
+
+        def _norm_ctx() -> Any:
+            try:
+                return torch_mod.inference_mode(False)
+            except Exception:
+                return asyncio.nullcontext() if hasattr(asyncio, "nullcontext") else __import__("contextlib").nullcontext()
+
+        with _norm_ctx():
+            def _pin(shape: tuple[int, ...], dt: Any) -> Any:
+                try:
+                    return torch_mod.zeros(shape, dtype=dt, pin_memory=True)
+                except Exception:
+                    return torch_mod.zeros(shape, dtype=dt)
+
+            self.pinned_rows = _pin((_STAGING_MAX_ROWS, _STAGING_MAX_WIDTH), dtype)
+            self.non_blocking = bool(self.pinned_rows.is_pinned())
+            rows_np = self.pinned_rows.numpy()
+            self.pinned_rows_np = rows_np
+            ctype = ctypes.c_int64 if dtype == torch_mod.int64 else ctypes.c_int32
+            self.pinned_rows_ct = (ctype * (_STAGING_MAX_ROWS * _STAGING_MAX_WIDTH)).from_buffer(rows_np)
+
+            self.pinned_ragged = _pin((3, _STAGING_MAX_RAGGED), torch_mod.int64)
+            rag_np = self.pinned_ragged.numpy()
+            self.pinned_ragged_np = rag_np
+            self.pinned_rag_ct = (ctypes.c_int64 * (3 * _STAGING_MAX_RAGGED)).from_buffer(rag_np)
+            self.dev_ragged = torch_mod.zeros((3, _STAGING_MAX_RAGGED), dtype=torch_mod.int64, device=device)
+
+
+def _get_overlay_staging(torch_mod: Any, device: Any, dtype: Any) -> _OverlayStaging | None:
+    if not isinstance(device, torch_mod.device) or dtype not in (torch_mod.int32, torch_mod.int64):
+        return None
+    key = (device.type, 0 if device.index is None else int(device.index), dtype)
+    cached = _STAGING_CACHE.get(key)
+    if cached is not None:
+        return cached
+    with _STAGING_LOCK:
+        cached = _STAGING_CACHE.get(key)
+        if cached is None:
+            cached = _OverlayStaging(torch_mod, device, dtype)
+            _STAGING_CACHE[key] = cached
+        return cached
+
+
+def _apply_2d_overlay_accelerator(
+    torch_mod: Any,
+    copied: Any,
+    updates: list[tuple[int, tuple[int, ...]]],
+    width: int,
+) -> Any:
+    device = copied.device
+    if len(updates) == 1:
+        staging = _get_overlay_staging(torch_mod, device, copied.dtype)
+        index, tokens = updates[0]
+        tlen = len(tokens)
+        if staging is not None and 0 < tlen <= _STAGING_MAX_WIDTH:
+            ct = staging.pinned_rows_ct
+            for pos, tok in enumerate(tokens):
+                ct[pos] = tok
+            copied[index, :tlen].copy_(staging.pinned_rows[0, :tlen], non_blocking=staging.non_blocking)
+            return copied
+        src = torch_mod.tensor(tokens, dtype=copied.dtype).to(device=device, non_blocking=True)
+        copied[index, :tlen] = src
+        return copied
+
+    if all(len(tokens) == width for _, tokens in updates):
+        row_indices = torch_mod.tensor([idx for idx, _ in updates], dtype=torch_mod.long).to(
+            device=device, non_blocking=True
+        )
+        src = torch_mod.tensor([list(tokens) for _, tokens in updates], dtype=copied.dtype).to(
+            device=device, non_blocking=True
+        )
+        target_view = copied if copied.shape[1] == width else copied[:, :width]
+        target_view.index_copy_(0, row_indices, src)
+        return copied
+
+    total_vals = sum(len(tokens) for _, tokens in updates)
+    staging = _get_overlay_staging(torch_mod, device, copied.dtype)
+    if staging is not None and 0 < total_vals <= _STAGING_MAX_RAGGED:
+        rag_ct = staging.pinned_rag_ct
+        stride = _STAGING_MAX_RAGGED
+        stride2 = 2 * _STAGING_MAX_RAGGED
+        cursor = 0
+        for index, tokens in updates:
+            for col_idx, tok in enumerate(tokens):
+                rag_ct[cursor] = index
+                rag_ct[stride + cursor] = col_idx
+                rag_ct[stride2 + cursor] = tok
+                cursor += 1
+        dev_rag = staging.dev_ragged[:, :total_vals]
+        dev_rag.copy_(staging.pinned_ragged[:, :total_vals], non_blocking=staging.non_blocking)
+        vals_dev = dev_rag[2] if copied.dtype == torch_mod.int64 else dev_rag[2].to(copied.dtype)
+        copied[dev_rag[0], dev_rag[1]] = vals_dev
+        return copied
+
+    rows: list[int] = []
+    cols: list[int] = []
+    vals: list[int] = []
+    for index, tokens in updates:
+        tlen = len(tokens)
+        rows.extend([index] * tlen)
+        cols.extend(range(tlen))
+        vals.extend(tokens)
+    if vals:
+        row_t = torch_mod.tensor(rows, dtype=torch_mod.long).to(device=device, non_blocking=True)
+        col_t = torch_mod.tensor(cols, dtype=torch_mod.long).to(device=device, non_blocking=True)
+        val_t = torch_mod.tensor(vals, dtype=copied.dtype).to(device=device, non_blocking=True)
+        copied[row_t, col_t] = val_t
+    return copied
+
+
 def _apply_2d_overlay(
     target: Any,
     updates: list[tuple[int, tuple[int, ...]]],
     width: int,
+    *,
+    inplace: bool = False,
 ) -> Any:
+    can_inplace = inplace and hasattr(target, "__setitem__")
     if hasattr(target, "new_tensor") and _is_accelerator_tensor(target):
-        device = target.device
         try:
             import torch
 
+            if torch.is_inference_mode_enabled():
+                copied = target if can_inplace else target.clone()
+                return _apply_2d_overlay_accelerator(torch, copied, updates, width)
             with torch.inference_mode():
-                copied = target.clone()
-                if len(updates) > 1 and all(len(tokens) == width for _, tokens in updates):
-                    row_indices = torch.tensor(
-                        [idx for idx, _ in updates], dtype=torch.long
-                    ).to(device=device, non_blocking=True)
-                    src = torch.tensor(
-                        [list(tokens) for _, tokens in updates], dtype=copied.dtype
-                    ).to(device=device, non_blocking=True)
-                    copied.index_copy_(0, row_indices, src)
-                    return copied
-                if len(updates) > 1:
-                    rows: list[int] = []
-                    cols: list[int] = []
-                    vals: list[int] = []
-                    for index, tokens in updates:
-                        tlen = len(tokens)
-                        rows.extend([index] * tlen)
-                        cols.extend(range(tlen))
-                        vals.extend(tokens)
-                    if vals:
-                        row_t = torch.tensor(rows, dtype=torch.long).to(device=device, non_blocking=True)
-                        col_t = torch.tensor(cols, dtype=torch.long).to(device=device, non_blocking=True)
-                        val_t = torch.tensor(vals, dtype=copied.dtype).to(device=device, non_blocking=True)
-                        copied[row_t, col_t] = val_t
-                    return copied
-                for index, tokens in updates:
-                    src = torch.tensor(tokens, dtype=copied.dtype).to(
-                        device=device, non_blocking=True
-                    )
-                    copied[index, : len(tokens)] = src
-                return copied
+                copied = target if can_inplace else target.clone()
+                return _apply_2d_overlay_accelerator(torch, copied, updates, width)
         except Exception:
             pass
-    copied = target.clone() if hasattr(target, "clone") else target.copy()
+    copied = target if can_inplace else (target.clone() if hasattr(target, "clone") else target.copy())
     if hasattr(copied, "new_tensor"):
         for index, tokens in updates:
             copied[index, : len(tokens)] = copied.new_tensor(tokens)
@@ -1018,16 +1128,38 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
             finish_update = getattr(engine, "finish_bundle_update", None) if engine is not None else None
             if engine is not None and engine.has_slot(request_id) and callable(prepare_update) and callable(finish_update):
                 incoming_layout: list[tuple[tuple[object, ...], tuple[int, ...], tuple[int, ...], int]] = []
-                seen_ids: set[tuple[object, ...]] = set()
+                incoming_meta: list[list[Any]] = []
+                by_id: dict[tuple[object, ...], int] = {}
                 p_count = int(prompt_token_count)
-                for toks, btoks in zip(draft_token_ids, boundary_token_ids):
+                for idx, (toks, btoks) in enumerate(zip(draft_token_ids, boundary_token_ids)):
                     t_tup = tuple(int(t) for t in toks)
                     b_tup = tuple(int(t) for t in btoks)
                     ident: tuple[object, ...] = ("tokens", t_tup, b_tup, p_count)
-                    if ident not in seen_ids:
-                        seen_ids.add(ident)
+                    raw_meta = candidate_metadata[idx] if candidate_metadata is not None else {}
+                    raw_cid = raw_meta.get("candidate_id") if isinstance(raw_meta, Mapping) else None
+                    cid = (str(raw_cid).strip() or None) if raw_cid is not None else str(idx)
+                    extra_cids = raw_meta.get("candidate_ids") if isinstance(raw_meta, Mapping) else None
+                    cids = tuple(dict.fromkeys((
+                        *((cid,) if cid is not None else ()),
+                        *(tuple(dict.fromkeys(str(v).strip() for v in extra_cids if str(v).strip())) if isinstance(extra_cids, (list, tuple)) else ()),
+                    )))
+                    raw_srcs = raw_meta.get("sources") if isinstance(raw_meta, Mapping) else None
+                    srcs = tuple(dict.fromkeys(str(v).strip() for v in raw_srcs if str(v).strip())) if isinstance(raw_srcs, (list, tuple)) else ()
+                    pos = by_id.get(ident)
+                    if pos is None:
+                        by_id[ident] = len(incoming_layout)
                         incoming_layout.append((ident, t_tup, b_tup, p_count))
-                unchanged = prepare_update(request_id, self.store, tuple(incoming_layout))
+                        incoming_meta.append([cid, cids, srcs])
+                    else:
+                        cur_m = incoming_meta[pos]
+                        cur_m[0] = cur_m[0] or cid
+                        cur_m[1] = tuple(dict.fromkeys((*cur_m[1], *cids)))
+                        cur_m[2] = tuple(dict.fromkeys((*cur_m[2], *srcs)))
+                meta_sig = tuple((m[0], m[1], m[2]) for m in incoming_meta)
+                try:
+                    unchanged = prepare_update(request_id, self.store, tuple(incoming_layout), meta_sig)
+                except TypeError:
+                    unchanged = prepare_update(request_id, self.store, tuple(incoming_layout))
                 receipt = super().register_draft_bundle(
                     request_id, draft_token_ids, boundary_token_ids, prompt_token_count,
                     candidate_metadata=candidate_metadata, external_request_id=external_request_id,
@@ -1072,9 +1204,10 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
         )
         items: list[tuple[int, str, Any, int]] = []
         store = self.store
+        req_dict = store._requests
         for index, raw_id in enumerate(request_ids):
             request_id = raw_id if isinstance(raw_id, str) else str(raw_id)
-            if not store.has_request(request_id):
+            if request_id not in req_dict:
                 continue
             if check_sampled and not sampled_token_ids[index]:
                 continue
@@ -1127,7 +1260,7 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
             )
             if not updates:
                 return value, False
-            return _apply_2d_overlay(value, updates, width), True
+            return _apply_2d_overlay(value, updates, width, inplace=True), True
         return value, False
 
     def apply(
@@ -1137,7 +1270,7 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
         *,
         sampled_token_ids: Sequence[Sequence[int]] | None = None,
     ) -> Any:
-        if not self.store.has_active_requests:
+        if not self.store._requests:
             return result
         input_batch = getattr(runner, "input_batch", None)
         request_ids = getattr(input_batch, "req_ids", None)
@@ -1190,7 +1323,9 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
 
     def apply_speculator(self, runner: Any, input_batch: Any, result: Any) -> Any:
         """Overlay D3 boundary drafts onto ``runner.speculator.propose`` output."""
-        if result is None or not self.store.has_active_requests:
+        store = self.store
+        req_dict = store._requests
+        if result is None or not req_dict:
             return result
         request_ids = getattr(input_batch, "req_ids", None)
         req_states = getattr(runner, "req_states", None)
@@ -1208,16 +1343,26 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
         width = min(self.k, int(shape[1]))
         if width <= 0:
             return result
-        store = self.store
         matched_rows: list[tuple[int, str, int]] = []
-        for batch_index, raw_id in enumerate(request_ids):
-            request_id = raw_id if isinstance(raw_id, str) else str(raw_id)
-            if not store.has_request(request_id):
-                continue
-            state_idx = req_map.get(request_id)
-            if state_idx is None:
-                continue
-            matched_rows.append((batch_index, request_id, int(state_idx)))
+        if len(req_dict) == 1 and isinstance(request_ids, list):
+            only_id = next(iter(req_dict))
+            state_idx = req_map.get(only_id)
+            if state_idx is not None:
+                try:
+                    matched_rows.append((request_ids.index(only_id), only_id, int(state_idx)))
+                except ValueError:
+                    for batch_index, raw_id in enumerate(request_ids):
+                        if type(raw_id) is not str and str(raw_id) == only_id:
+                            matched_rows.append((batch_index, only_id, int(state_idx)))
+        else:
+            for batch_index, raw_id in enumerate(request_ids):
+                request_id = raw_id if type(raw_id) is str else str(raw_id)
+                if request_id not in req_dict:
+                    continue
+                state_idx = req_map.get(request_id)
+                if state_idx is None:
+                    continue
+                matched_rows.append((batch_index, request_id, int(state_idx)))
         if not matched_rows:
             return result
         tokens_buf = _device_buffer(all_token_ids)
@@ -1235,15 +1380,13 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
                 )
                 if not matched_rows:
                     return result
-        state_indices = [state_idx for _, _, state_idx in matched_rows]
-        if hasattr(total_len_buf, "tolist"):
-            if len(state_indices) == 1:
-                idx0 = state_indices[0]
-                lengths = total_len_buf[idx0 : idx0 + 1].tolist()
-            else:
-                lengths = total_len_buf[state_indices].tolist()
+        if len(matched_rows) == 1 and hasattr(total_len_buf, "tolist"):
+            idx0 = matched_rows[0][2]
+            lengths = total_len_buf[idx0 : idx0 + 1].tolist()
+        elif hasattr(total_len_buf, "tolist"):
+            lengths = total_len_buf[[state_idx for _, _, state_idx in matched_rows]].tolist()
         else:
-            lengths = [int(total_len_buf[idx]) for idx in state_indices]
+            lengths = [int(total_len_buf[state_idx]) for _, _, state_idx in matched_rows]
         plans = store.plan_batch_reads(
             [
                 (pos, request_id, int(seq_len))
@@ -1261,7 +1404,7 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
             try:
                 import torch
 
-                with torch.inference_mode():
+                if torch.is_inference_mode_enabled():
                     non_empty_slices = [
                         tokens_buf[matched_rows[pos][2], lo:hi]
                         for pos, _, lo, hi, _ in plans
@@ -1273,6 +1416,19 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
                         flat = non_empty_slices[0].tolist()
                     else:
                         flat = torch.cat(non_empty_slices, dim=0).tolist()
+                else:
+                    with torch.inference_mode():
+                        non_empty_slices = [
+                            tokens_buf[matched_rows[pos][2], lo:hi]
+                            for pos, _, lo, hi, _ in plans
+                            if hi > lo
+                        ]
+                        if not non_empty_slices:
+                            flat = []
+                        elif len(non_empty_slices) == 1:
+                            flat = non_empty_slices[0].tolist()
+                        else:
+                            flat = torch.cat(non_empty_slices, dim=0).tolist()
                 cursor = 0
                 for _, _, lo, hi, _ in plans:
                     span = max(0, hi - lo)
@@ -1298,17 +1454,19 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
                 hi,
                 lo,
                 version,
-                tokens_buf[matched_rows[pos][2]],
+                matched_rows[pos][2],
             )
             for (pos, request_id, lo, hi, version), sliced in zip(plans, sliced_rows)
         ]
         updates = [
             (row_index, proposal.token_ids)
-            for row_index, proposal in store.offer_sliced_batch(sliced_items, max_tokens=width)
+            for row_index, proposal in store.offer_sliced_batch(
+                sliced_items, max_tokens=width, fallback_matrix=tokens_buf
+            )
         ]
         if not updates:
             return result
-        return _apply_2d_overlay(result, updates, width)
+        return _apply_2d_overlay(result, updates, width, inplace=True)
 
 
 class VLLMBoundaryProposer(_VLLMDraftState):

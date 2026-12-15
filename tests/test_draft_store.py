@@ -116,6 +116,23 @@ class BoundaryDraftStoreTest(unittest.TestCase):
         assert outcome is not None
         self.assertEqual((outcome.proposed_tokens, outcome.accepted_tokens), (2, 2))
 
+    def test_numpy_long_scan_and_lazy_fallback_matrix(self) -> None:
+        import numpy as np
+
+        store = BoundaryDraftStore(max_draft_tokens=3)
+        store.register_bundle(DraftBundle("np", (_draft("np", tokens=(20, 21, 22), boundary=(10, 11), prompt_tokens=4),)))
+        arr = np.full((80,), 7, dtype=np.int32)
+        arr[12:14] = [10, 11]
+        arr[62:64] = [10, 11]
+        prop = store.offer("np", arr, sequence_length=64)
+        assert prop is not None
+        self.assertEqual((prop.boundary_index, prop.token_ids), (58, (20, 21, 22)))
+
+        store.register_bundle(DraftBundle("fb", (_draft("fb", tokens=(30, 31), boundary=(10,), prompt_tokens=2),)))
+        mat = np.asarray([[90, 91, 10, 0]], dtype=np.int32)
+        res = store.offer_sliced_batch([(0, "fb", (), 3, 3, 999, 0)], fallback_matrix=mat)
+        self.assertEqual([(idx, p.token_ids) for idx, p in res], [(0, (30, 31))])
+
 
 class DraftBuilderAndFeedbackTest(unittest.IsolatedAsyncioTestCase):
     async def test_builder_callable_and_http_feedback_roundtrip(self) -> None:

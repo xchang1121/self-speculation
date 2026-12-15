@@ -329,6 +329,36 @@ class VLLMProposerAndOverlayTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(engine._slot_dirty, set())
             self.assertIsNone(overlay._get_device_engine(fake_result))
 
+    def test_device_engine_deduplicates_boundaries_and_skips_sync_when_unchanged(self) -> None:
+        import torch
+        from self_speculation.integrations._vllm_device_overlay import DeviceOverlayEngine
+        from self_speculation.integrations.vllm import _apply_2d_overlay
+
+        arr = np.asarray([[1, 2, 3], [4, 5, 6]], dtype=np.int64)
+        cloned = _apply_2d_overlay(arr, [(0, (7, 8, 9))], 3, inplace=False)
+        self.assertEqual(arr[0].tolist(), [1, 2, 3])
+        self.assertEqual(cloned[0].tolist(), [7, 8, 9])
+        _apply_2d_overlay(arr, [(1, (10, 11))], 3, inplace=True)
+        self.assertEqual(arr[1].tolist(), [10, 11, 6])
+
+        overlay = VLLMBoundaryOverlay(3)
+        overlay._device_engine = DeviceOverlayEngine(torch.device("cpu"), max_slots=4)
+        overlay.register_draft_bundle("r1", [[20, 21, 22], [30, 31, 32]], [[10, 11], [10, 11]], 2)
+        eng = overlay._device_engine
+        slot = eng._free_slots.pop()
+        eng._req_to_slot["r1"] = slot
+        eng._upload_slot(slot, overlay.store.get_request_state("r1"))
+        self.assertEqual(eng._slot_bound_owners[slot], [0, 0])
+        self.assertEqual(int(eng._cand_meta_np[slot, 8, 1]), 0)
+        eng._slot_dirty.add(slot)
+        with patch.object(eng, "sync_request_to_store", wraps=eng.sync_request_to_store) as sync_spy:
+            overlay.register_draft_bundle("r1", [[20, 21, 22], [30, 31, 32]], [[10, 11], [10, 11]], 2)
+            sync_spy.assert_not_called()
+            self.assertIn(slot, eng._slot_dirty)
+            overlay.register_draft_bundle("r1", [[20, 21, 22], [40, 41, 42]], [[10, 11], [10, 11]], 2)
+            sync_spy.assert_called_once()
+            self.assertNotIn(slot, eng._slot_dirty)
+
 
 if __name__ == "__main__":
     unittest.main()
