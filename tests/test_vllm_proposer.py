@@ -184,8 +184,8 @@ class VLLMProposerAndOverlayTest(unittest.IsolatedAsyncioTestCase):
         overlay.apply(worker.model_runner, wrapper)
         self.assertEqual(wrapper.draft_token_ids[0, :2].tolist(), [31, 32])
 
-    def test_vllm_v2_speculator_overlay_and_gpu_engine_sync(self) -> None:
-        class FakeV2Runner:
+    def test_vllm_speculator_overlay_and_device_engine_sync(self) -> None:
+        class FakeSpeculatorRunner:
             def __init__(self) -> None:
                 self.num_speculative_steps = 3
                 self.speculator = SimpleNamespace(
@@ -198,20 +198,20 @@ class VLLMProposerAndOverlayTest(unittest.IsolatedAsyncioTestCase):
                     all_token_ids=SimpleNamespace(gpu=np.asarray([[90, 91, 5, 0, 0], [90, 91, 10, 0, 0]], dtype=np.int32)),
                 )
 
-        class V2Worker:
+        class SpeculatorWorker:
             pass
 
-        w = V2Worker()
-        w.model_runner = FakeV2Runner()
-        install_vllm_worker_rpc(V2Worker)
+        w = SpeculatorWorker()
+        w.model_runner = FakeSpeculatorRunner()
+        install_vllm_worker_rpc(SpeculatorWorker)
         self.assertTrue(w.self_speculation_register_draft_bundle("actor", [[20, 21, 22, 23]], [[10]], None, None)["registered"])
         batch = SimpleNamespace(req_ids=["other", "chatcmpl-actor-1"])
         self.assertEqual(w.model_runner.speculator.propose(batch, dummy_run=True).tolist(), [[1, 2, 3], [4, 5, 6]])
         self.assertEqual(w.model_runner.speculator.propose(batch).tolist(), [[1, 2, 3], [20, 21, 22]])
         self.assertTrue(w.self_speculation_clear_draft("actor")["removed"])
 
-        # GPU engine sync roundtrip on status + clear.
-        class FakeGPU:
+        # Device engine sync roundtrip on status + clear.
+        class FakeDeviceEngine:
             slots: set[str] = set()
 
             def has_slot(self, rid: str) -> bool:
@@ -238,16 +238,96 @@ class VLLMProposerAndOverlayTest(unittest.IsolatedAsyncioTestCase):
                     self.sync_request_to_store(rid, store, release=release)
 
         overlay = VLLMBoundaryOverlay(3)
-        overlay._gpu_engine = FakeGPU()
+        overlay._device_engine = FakeDeviceEngine()
         overlay.register_draft_bundle("r1", [[20, 21, 22]], [[10]], 2)
         r = SimpleNamespace(req_states=SimpleNamespace(
             req_id_to_index={"r1": 0},
             all_token_ids=SimpleNamespace(gpu=np.zeros((1, 8), dtype=np.int32)),
             total_len=SimpleNamespace(gpu=np.asarray([3], dtype=np.int32)),
         ))
-        out = overlay.apply_v2(r, SimpleNamespace(req_ids=["r1"]), np.asarray([[1, 2, 3]], dtype=np.int64))
+        out = overlay.apply_speculator(r, SimpleNamespace(req_ids=["r1"]), np.asarray([[1, 2, 3]], dtype=np.int64))
         self.assertEqual(out[0, :2].tolist(), [20, 21])
         self.assertEqual(overlay.clear_request("r1")["verification"]["num_accepted_draft_tokens"], 2)
+
+    def test_unified_accelerator_engine_accepts_npu_and_falls_back_on_kernel_error(self) -> None:
+        import torch
+        from self_speculation.integrations import _vllm_device_overlay as dev_mod
+        from self_speculation.integrations.vllm import _worker_prompt_token_count
+
+        npu_dev = SimpleNamespace(type="npu")
+
+        class _FakeNPUTensor:
+            def __init__(self, data, dtype=torch.int32, dev=npu_dev) -> None:
+                self._t = torch.as_tensor(data, dtype=dtype)
+                self.device = dev
+                self.is_cuda = False
+
+            @property
+            def shape(self):
+                return self._t.shape
+
+            @property
+            def ndim(self) -> int:
+                return self._t.ndim
+
+            @property
+            def dtype(self):
+                return self._t.dtype
+
+            def stride(self, dim: int) -> int:
+                return self._t.stride(dim)
+
+            def tolist(self):
+                return self._t.tolist()
+
+            def item(self):
+                return self._t.item()
+
+            def clone(self):
+                return self._t.clone()
+
+            def __getitem__(self, idx):
+                sub = self._t[idx]
+                return _FakeNPUTensor(sub, dtype=sub.dtype, dev=self.device) if isinstance(sub, torch.Tensor) else sub
+
+        npu_runner = SimpleNamespace(
+            req_states=SimpleNamespace(
+                req_id_to_index={"r1": 0},
+                prompt_len=SimpleNamespace(npu=_FakeNPUTensor([2])),
+                all_token_ids=SimpleNamespace(npu=_FakeNPUTensor([[90, 91, 10, 0, 0, 0]])),
+                total_len=SimpleNamespace(npu=_FakeNPUTensor([3])),
+            )
+        )
+        self.assertEqual(_worker_prompt_token_count(npu_runner, "r1"), 2)
+
+        overlay = VLLMBoundaryOverlay(3)
+        overlay.register_draft_bundle("r1", [[20, 21, 22]], [[10]], 2)
+
+        orig_engine_cls = dev_mod.DeviceOverlayEngine
+
+        def _make_cpu_backed_engine(dev):
+            eng = orig_engine_cls(torch.device("cpu"), max_slots=4)
+            eng.device = dev
+            return eng
+
+        fake_result = _FakeNPUTensor([[1, 2, 3]], dtype=torch.int64)
+        with patch.object(dev_mod, "TRITON_AVAILABLE", True), patch.object(
+            dev_mod, "DeviceOverlayEngine", _make_cpu_backed_engine
+        ), patch.object(
+            dev_mod,
+            "_boundary_overlay_kernel",
+            new=lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("unsupported triton target")),
+            create=True,
+        ):
+            engine = overlay._get_device_engine(fake_result)
+            self.assertIsNotNone(engine)
+            self.assertEqual(engine.device.type, "npu")
+            out = overlay.apply_speculator(npu_runner, SimpleNamespace(req_ids=["r1"]), fake_result)
+            self.assertEqual(out[0, :3].tolist(), [20, 21, 22])
+            self.assertTrue(engine._disabled)
+            self.assertEqual(engine._req_to_slot, {})
+            self.assertEqual(engine._slot_dirty, set())
+            self.assertIsNone(overlay._get_device_engine(fake_result))
 
 
 if __name__ == "__main__":

@@ -2531,7 +2531,7 @@ def install_self_speculation_routes(
         except Exception as error:
             raise HTTPException(status_code=503, detail=str(error)) from error
 
-    async def _json_body(request: Request) -> Mapping[str, Any]:
+    async def _json_body(request: Any) -> Mapping[str, Any]:
         try:
             payload = json_loads(await request.body())
         except Exception as error:
@@ -2540,20 +2540,20 @@ def install_self_speculation_routes(
             raise HTTPException(status_code=422, detail="request body must be a JSON object")
         return payload
 
-    def _json_response(payload: Any) -> Response:
+    def _json_response(payload: Any) -> Any:
         return Response(content=json_dumps_bytes(payload), media_type="application/json")
 
-    def receipt_payload(receipt: DraftReceipt) -> Response:
+    def receipt_payload(receipt: DraftReceipt) -> Any:
         return _json_response({
             "request_id": receipt.request_id, "registered": receipt.registered,
             "draft_token_count": receipt.draft_token_count, "accepted_token_count": receipt.accepted_token_count,
             "details": dict(receipt.details),
         })
 
-    async def candidates(request: Request) -> Response:
+    async def candidates(request: Any) -> Any:
         return receipt_payload(await _guard(control_plane.submit_candidates(await _json_body(request))))
 
-    async def fork(request: Request) -> Response:
+    async def fork(request: Any) -> Any:
         payload = await _json_body(request)
         options = payload.get("options")
         if not (isinstance(options, Mapping) and options.get("stream") is True):
@@ -2750,7 +2750,7 @@ def install_self_speculation_routes(
 
         return StreamingResponse(_stream(), media_type="application/x-ndjson")
 
-    async def clear(request: Request) -> Response:
+    async def clear(request: Any) -> Any:
         request_id = str((await _json_body(request)).get("request_id") or "")
         verification = await _guard(control_plane.clear(request_id))
         return _json_response({
@@ -2758,7 +2758,7 @@ def install_self_speculation_routes(
             **({"verification": verification.to_mapping()} if verification is not None else {}),
         })
 
-    async def capabilities() -> Response:
+    async def capabilities() -> Any:
         runner = control_plane.fork_runner
         cached = bool(runner is not None and runner.max_cached_bases > 0)
         return _json_response({
@@ -2772,6 +2772,8 @@ def install_self_speculation_routes(
 
     for fn in (candidates, fork, clear):
         fn.__annotations__["request"] = Request
+    for fn in (candidates, fork, clear, capabilities):
+        fn.__annotations__["return"] = Response
     add_api_route(prefix + "/candidates", candidates, methods=["POST"])
     add_api_route(prefix + "/fork", fork, methods=["POST"])
     add_api_route(prefix + "/clear", clear, methods=["POST"])

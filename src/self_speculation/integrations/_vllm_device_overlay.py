@@ -1,6 +1,7 @@
-"""Zero-sync Triton GPU fast path for vLLM V2 D3 boundary draft overlay.
+"""Zero-sync Triton device fast path for vLLM speculator D3 boundary draft overlay.
 
-Only imported lazily on CUDA vLLM V2 runners; non-CUDA and NPU paths remain untouched.
+Shared across GPU (CUDA) and Ascend NPU runners; falls back cleanly to batched
+host readback if Triton is unavailable or fails kernel launch.
 """
 
 from __future__ import annotations
@@ -35,7 +36,7 @@ RING_DEPTH = 16
 if TRITON_AVAILABLE:
 
     @triton.jit
-    def _v2_boundary_overlay_kernel(
+    def _boundary_overlay_kernel(
         dispatch_batch_ptr,
         dispatch_state_ptr,
         dispatch_slot_ptr,
@@ -257,12 +258,21 @@ if TRITON_AVAILABLE:
                         tl.store(ctr_ptr + 4, tl.load(ctr_ptr + 4) + 1)
 
 
-class V2GPUOverlayEngine:
-    """Manage GPU-resident slot tables and async Triton launches for ``apply_v2``."""
+def _is_device_tensor(tensor: Any, expected_device: Any = None) -> bool:
+    device = getattr(tensor, "device", None)
+    if device is None or getattr(device, "type", "cpu") == "cpu":
+        return False
+    return expected_device is None or device == expected_device
+
+
+class DeviceOverlayEngine:
+    """Manage device-resident slot tables and async Triton launches for ``apply_speculator``."""
 
     def __init__(self, device: torch.device, max_slots: int = MAX_SLOTS) -> None:
         self.device = device
         self.max_slots = max_slots
+        self._disabled = False
+        self._kernel_verified = False
         self._req_to_slot: dict[str, int] = {}
         self._free_slots: list[int] = list(range(max_slots - 1, -1, -1))
         self._slot_dirty: set[int] = set()
@@ -273,29 +283,35 @@ class V2GPUOverlayEngine:
             int, tuple[int, str | None, tuple[str, ...], tuple[str, ...]]
         ] = {}
 
-        pin = lambda shape: torch.zeros(shape, dtype=torch.int32, pin_memory=True)
-        gpu = lambda shape: torch.zeros(shape, dtype=torch.int32, device=device)
-        self._dispatch_cpu = pin((RING_DEPTH, 3, max_slots))
-        self._dispatch_np = self._dispatch_cpu.numpy()
-        self._dispatch_gpu = gpu((RING_DEPTH, 3, max_slots))
+        def _pin(shape: tuple[int, ...]) -> torch.Tensor:
+            try:
+                return torch.zeros(shape, dtype=torch.int32, pin_memory=True)
+            except Exception:
+                return torch.zeros(shape, dtype=torch.int32)
 
-        self._cand_meta_cpu = pin((max_slots, CAND_META_ROWS, MAX_CANDS))
+        dev = lambda shape: torch.zeros(shape, dtype=torch.int32, device=device)
+        self._dispatch_cpu = _pin((RING_DEPTH, 3, max_slots))
+        self._pin_non_blocking = bool(self._dispatch_cpu.is_pinned())
+        self._dispatch_np = self._dispatch_cpu.numpy()
+        self._dispatch_gpu = dev((RING_DEPTH, 3, max_slots))
+
+        self._cand_meta_cpu = _pin((max_slots, CAND_META_ROWS, MAX_CANDS))
         self._cand_meta_np = self._cand_meta_cpu.numpy()
-        self._slot_state_cpu = pin((max_slots, SLOT_STATE_WORDS))
+        self._slot_state_cpu = _pin((max_slots, SLOT_STATE_WORDS))
         self._slot_state_np = self._slot_state_cpu.numpy()
-        self._bound_cpu = pin((max_slots, MAX_BOUND_POOL))
+        self._bound_cpu = _pin((max_slots, MAX_BOUND_POOL))
         self._bound_np = self._bound_cpu.numpy()
-        self._draft_cpu = pin((max_slots, MAX_DRAFT_POOL))
+        self._draft_cpu = _pin((max_slots, MAX_DRAFT_POOL))
         self._draft_np = self._draft_cpu.numpy()
-        self._pend_tok_cpu = pin((max_slots, MAX_K))
+        self._pend_tok_cpu = _pin((max_slots, MAX_K))
         self._pend_tok_np = self._pend_tok_cpu.numpy()
 
-        self._cand_meta_gpu = gpu((max_slots, CAND_META_ROWS, MAX_CANDS))
-        self._slot_state_gpu = gpu((max_slots, SLOT_STATE_WORDS))
-        self.bound_pool = gpu((max_slots, MAX_BOUND_POOL))
-        self.draft_pool = gpu((max_slots, MAX_DRAFT_POOL))
-        self.slot_pending_tokens = gpu((max_slots, MAX_K))
-        self.slot_step_log = gpu((max_slots, MAX_LOG_STEPS, 3))
+        self._cand_meta_gpu = dev((max_slots, CAND_META_ROWS, MAX_CANDS))
+        self._slot_state_gpu = dev((max_slots, SLOT_STATE_WORDS))
+        self.bound_pool = dev((max_slots, MAX_BOUND_POOL))
+        self.draft_pool = dev((max_slots, MAX_DRAFT_POOL))
+        self.slot_pending_tokens = dev((max_slots, MAX_K))
+        self.slot_step_log = dev((max_slots, MAX_LOG_STEPS, 3))
 
     def has_slot(self, request_id: str) -> bool:
         return request_id in self._req_to_slot
@@ -373,15 +389,16 @@ class V2GPUOverlayEngine:
         else:
             self._initial_pending_meta.pop(slot, None)
 
+        nb = self._pin_non_blocking
         with torch.inference_mode():
             if plen > 0:
-                self.slot_pending_tokens[slot, :plen].copy_(self._pend_tok_cpu[slot, :plen], non_blocking=True)
-            self._cand_meta_gpu[slot].copy_(self._cand_meta_cpu[slot], non_blocking=True)
-            self._slot_state_gpu[slot].copy_(self._slot_state_cpu[slot], non_blocking=True)
+                self.slot_pending_tokens[slot, :plen].copy_(self._pend_tok_cpu[slot, :plen], non_blocking=nb)
+            self._cand_meta_gpu[slot].copy_(self._cand_meta_cpu[slot], non_blocking=nb)
+            self._slot_state_gpu[slot].copy_(self._slot_state_cpu[slot], non_blocking=nb)
             if b_cur > b_skip:
-                self.bound_pool[slot, b_skip:b_cur].copy_(self._bound_cpu[slot, b_skip:b_cur], non_blocking=True)
+                self.bound_pool[slot, b_skip:b_cur].copy_(self._bound_cpu[slot, b_skip:b_cur], non_blocking=nb)
             if d_cur > d_skip:
-                self.draft_pool[slot, d_skip:d_cur].copy_(self._draft_cpu[slot, d_skip:d_cur], non_blocking=True)
+                self.draft_pool[slot, d_skip:d_cur].copy_(self._draft_cpu[slot, d_skip:d_cur], non_blocking=nb)
 
         self._slot_num_cands_cpu[slot] = num_cands
         self._slot_layout[slot] = new_layout
@@ -491,8 +508,11 @@ class V2GPUOverlayEngine:
         width: int,
     ) -> list[tuple[int, str, int]]:
         if (
-            not TRITON_AVAILABLE
-            or not result.is_cuda
+            self._disabled
+            or not TRITON_AVAILABLE
+            or not _is_device_tensor(result, self.device)
+            or not _is_device_tensor(tokens_buf, self.device)
+            or not _is_device_tensor(total_len_buf, self.device)
             or tokens_buf.ndim != 2
             or tokens_buf.stride(1) != 1
             or total_len_buf.ndim != 1
@@ -504,6 +524,8 @@ class V2GPUOverlayEngine:
 
         dispatched: list[tuple[int, int, int]] = []
         fallback: list[tuple[int, str, int]] = []
+        new_slots: list[tuple[str, int]] = []
+        pre_dirty = set(self._slot_dirty) if not self._kernel_verified else None
         for batch_index, request_id, state_idx in matched_rows:
             slot = self._req_to_slot.get(request_id)
             if slot is None:
@@ -514,6 +536,8 @@ class V2GPUOverlayEngine:
                 slot = self._free_slots.pop()
                 self._req_to_slot[request_id] = slot
                 self._upload_slot(slot, state)
+                if not self._kernel_verified:
+                    new_slots.append((request_id, slot))
             dispatched.append((batch_index, state_idx, slot))
 
         if dispatched:
@@ -525,16 +549,37 @@ class V2GPUOverlayEngine:
                 np_row[0, idx], np_row[1, idx], np_row[2, idx] = b_idx, s_idx, slot
                 self._slot_dirty.add(slot)
             gpu_row = self._dispatch_gpu[ring]
-            gpu_row[:, :n].copy_(self._dispatch_cpu[ring, :, :n], non_blocking=True)
-            _v2_boundary_overlay_kernel[(n,)](
-                gpu_row[0], gpu_row[1], gpu_row[2],
-                tokens_buf, tokens_buf.stride(0), total_len_buf,
-                result, result.stride(0),
-                self._cand_meta_gpu, self.bound_pool, self.draft_pool,
-                self._slot_state_gpu, self.slot_pending_tokens, self.slot_step_log,
-                width, store.inject_window, int(getattr(store, "resync_anchor_tokens", 0)),
-                MAX_CANDS_C=MAX_CANDS, MAX_BOUND_POOL_C=MAX_BOUND_POOL, MAX_DRAFT_POOL_C=MAX_DRAFT_POOL,
-                MAX_K_C=MAX_K, MAX_LOG_STEPS_C=MAX_LOG_STEPS, SLOT_STATE_WORDS_C=SLOT_STATE_WORDS,
-                num_warps=1,
-            )
+            try:
+                with torch.inference_mode():
+                    # Copy the whole contiguous [3, max_slots] ring slot (~768 B) rather than a
+                    # strided [:, :n] slice so both CUDA and CANN NPU stay on the async DMA fast path.
+                    gpu_row.copy_(
+                        self._dispatch_cpu[ring],
+                        non_blocking=self._pin_non_blocking,
+                    )
+                    _boundary_overlay_kernel[(n,)](
+                        gpu_row[0], gpu_row[1], gpu_row[2],
+                        tokens_buf, tokens_buf.stride(0), total_len_buf,
+                        result, result.stride(0),
+                        self._cand_meta_gpu, self.bound_pool, self.draft_pool,
+                        self._slot_state_gpu, self.slot_pending_tokens, self.slot_step_log,
+                        width, store.inject_window, int(getattr(store, "resync_anchor_tokens", 0)),
+                        MAX_CANDS_C=MAX_CANDS, MAX_BOUND_POOL_C=MAX_BOUND_POOL, MAX_DRAFT_POOL_C=MAX_DRAFT_POOL,
+                        MAX_K_C=MAX_K, MAX_LOG_STEPS_C=MAX_LOG_STEPS, SLOT_STATE_WORDS_C=SLOT_STATE_WORDS,
+                        num_warps=1,
+                    )
+                self._kernel_verified = True
+            except Exception:
+                if not self._kernel_verified:
+                    self._disabled = True
+                    if pre_dirty is not None:
+                        self._slot_dirty = pre_dirty
+                    for rid, slot in new_slots:
+                        self._req_to_slot.pop(rid, None)
+                        self._slot_num_cands_cpu.pop(slot, None)
+                        self._slot_layout.pop(slot, None)
+                        self._initial_pending_meta.pop(slot, None)
+                        self._free_slots.append(slot)
+                    return matched_rows
+                raise
         return fallback

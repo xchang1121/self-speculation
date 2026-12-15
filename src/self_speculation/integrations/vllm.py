@@ -28,7 +28,7 @@ from ..drafts import (
 
 
 _HOOK_MARKER = "_self_speculation_request_id_hook"
-_SPECULATOR_HOOK_MARKER = "_self_speculation_v2_speculator_hook"
+_SPECULATOR_HOOK_MARKER = "_self_speculation_speculator_hook"
 _RPC_MARKER = "_self_speculation_worker_rpc"
 _OVERLAY_ATTR = "_self_speculation_boundary_overlay"
 REGISTER_DRAFT_BUNDLE_RPC = "self_speculation_register_draft_bundle"
@@ -74,7 +74,7 @@ def _runner_spec_token_limit(runner: Any) -> int:
     return 0
 
 
-def _install_v2_speculator_overlay(runner: Any, overlay: "VLLMBoundaryOverlay") -> bool:
+def _install_speculator_overlay(runner: Any, overlay: "VLLMBoundaryOverlay") -> bool:
     speculator = getattr(runner, "speculator", None)
     if speculator is None:
         return False
@@ -96,7 +96,7 @@ def _install_v2_speculator_overlay(runner: Any, overlay: "VLLMBoundaryOverlay") 
         )
         if input_batch is None:
             return result
-        return overlay.apply_v2(runner, input_batch, result)
+        return overlay.apply_speculator(runner, input_batch, result)
 
     setattr(speculator, "propose", propose_with_overlay)
     setattr(speculator, _SPECULATOR_HOOK_MARKER, True)
@@ -124,8 +124,21 @@ def _worker_proposer(worker: Any) -> Any | None:
     if hasattr(type(runner), "propose_draft_token_ids"):
         install_vllm_request_id_hook(type(runner))
     elif speculator is not None:
-        _install_v2_speculator_overlay(runner, overlay)
+        _install_speculator_overlay(runner, overlay)
     return overlay
+
+
+def _device_buffer(holder: Any) -> Any:
+    for attr in ("gpu", "npu"):
+        buf = getattr(holder, attr, None)
+        if buf is not None:
+            return buf
+    return holder
+
+
+def _is_accelerator_tensor(value: Any) -> bool:
+    device = getattr(value, "device", None)
+    return device is not None and getattr(device, "type", "cpu") != "cpu"
 
 
 def _worker_prompt_token_count(runner: Any, request_id: str) -> int:
@@ -150,9 +163,12 @@ def _worker_prompt_token_count(runner: Any, request_id: str) -> int:
         np_arr = getattr(prompt_len, "np", None)
         if np_arr is not None:
             return int(np_arr[req_idx])
-        gpu_arr = getattr(prompt_len, "gpu", None)
-        if gpu_arr is not None:
-            return int(gpu_arr[req_idx].item())
+        cpu_attr = getattr(prompt_len, "cpu", None)
+        if cpu_attr is not None and not callable(cpu_attr):
+            return int(cpu_attr[req_idx])
+        dev_arr = _device_buffer(prompt_len)
+        if dev_arr is not None and dev_arr is not prompt_len:
+            return int(dev_arr[req_idx].item())
         if prompt_len is not None:
             return int(prompt_len[req_idx])
     raise VLLMIntegrationError(
@@ -887,14 +903,13 @@ def _apply_2d_overlay(
     updates: list[tuple[int, tuple[int, ...]]],
     width: int,
 ) -> Any:
-    copied = target.clone() if hasattr(target, "clone") else target.copy()
-    if hasattr(copied, "new_tensor"):
-        device = getattr(copied, "device", None)
-        is_accelerator = device is not None and getattr(device, "type", "cpu") != "cpu"
-        if is_accelerator:
-            try:
-                import torch
+    if hasattr(target, "new_tensor") and _is_accelerator_tensor(target):
+        device = target.device
+        try:
+            import torch
 
+            with torch.inference_mode():
+                copied = target.clone()
                 if len(updates) > 1 and all(len(tokens) == width for _, tokens in updates):
                     row_indices = torch.tensor(
                         [idx for idx, _ in updates], dtype=torch.long
@@ -925,8 +940,10 @@ def _apply_2d_overlay(
                     )
                     copied[index, : len(tokens)] = src
                 return copied
-            except Exception:
-                pass
+        except Exception:
+            pass
+    copied = target.clone() if hasattr(target, "clone") else target.copy()
+    if hasattr(copied, "new_tensor"):
         for index, tokens in updates:
             copied[index, : len(tokens)] = copied.new_tensor(tokens)
         return copied
@@ -940,39 +957,47 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
 
     def __init__(self, num_speculative_tokens: int) -> None:
         super().__init__(num_speculative_tokens)
-        self._gpu_engine: Any = None
-        self._gpu_engine_disabled = False
+        self._device_engine: Any = None
+        self._device_engine_disabled = False
 
-    def _get_gpu_engine(self, result: Any) -> Any | None:
-        if self._gpu_engine_disabled:
+    def _get_device_engine(self, result: Any) -> Any | None:
+        if self._device_engine_disabled:
             return None
-        if self._gpu_engine is not None:
-            return self._gpu_engine
-        if not getattr(result, "is_cuda", False):
+        if self._device_engine is not None:
+            if getattr(self._device_engine, "_disabled", False):
+                self._device_engine_disabled = True
+                return None
+            return self._device_engine
+        if not _is_accelerator_tensor(result):
             return None
         try:
-            from ._vllm_gpu_overlay import TRITON_AVAILABLE, V2GPUOverlayEngine
+            from ._vllm_device_overlay import DeviceOverlayEngine, TRITON_AVAILABLE
 
             if not TRITON_AVAILABLE:
-                self._gpu_engine_disabled = True
+                self._device_engine_disabled = True
                 return None
-            self._gpu_engine = V2GPUOverlayEngine(result.device)
-            return self._gpu_engine
+            self._device_engine = DeviceOverlayEngine(result.device)
+            return self._device_engine
         except Exception:
-            self._gpu_engine_disabled = True
+            self._device_engine_disabled = True
             return None
 
-    def _sync_gpu(self, *request_ids: str, release: bool = True, all_slots: bool = False) -> None:
-        gpu = self._gpu_engine
-        if gpu is None:
+    def _sync_device_engine(
+        self,
+        *request_ids: str,
+        release: bool = True,
+        all_slots: bool = False,
+    ) -> None:
+        engine = self._device_engine
+        if engine is None:
             return
         if all_slots:
-            if gpu.has_any_slots():
-                gpu.sync_all_to_store(self.store, release=release)
+            if engine.has_any_slots():
+                engine.sync_all_to_store(self.store, release=release)
             return
         for rid in request_ids:
-            if rid and gpu.has_slot(rid):
-                gpu.sync_request_to_store(rid, self.store, release=release)
+            if rid and engine.has_slot(rid):
+                engine.sync_request_to_store(rid, self.store, release=release)
 
     def register_draft_bundle(
         self,
@@ -986,12 +1011,12 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
     ) -> dict[str, Any]:
         with self._alias_lock:
             previous = self._request_aliases.get(external_request_id or request_id)
-            gpu = self._gpu_engine
+            engine = self._device_engine
             if previous and previous != request_id:
-                self._sync_gpu(previous, release=True)
-            prepare_update = getattr(gpu, "prepare_bundle_update", None) if gpu is not None else None
-            finish_update = getattr(gpu, "finish_bundle_update", None) if gpu is not None else None
-            if gpu is not None and gpu.has_slot(request_id) and callable(prepare_update) and callable(finish_update):
+                self._sync_device_engine(previous, release=True)
+            prepare_update = getattr(engine, "prepare_bundle_update", None) if engine is not None else None
+            finish_update = getattr(engine, "finish_bundle_update", None) if engine is not None else None
+            if engine is not None and engine.has_slot(request_id) and callable(prepare_update) and callable(finish_update):
                 incoming_layout: list[tuple[tuple[object, ...], tuple[int, ...], tuple[int, ...], int]] = []
                 seen_ids: set[tuple[object, ...]] = set()
                 p_count = int(prompt_token_count)
@@ -1010,7 +1035,7 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
                 if not unchanged:
                     finish_update(request_id, self.store)
                 return receipt
-            self._sync_gpu(request_id, release=True)
+            self._sync_device_engine(request_id, release=True)
             return super().register_draft_bundle(
                 request_id, draft_token_ids, boundary_token_ids, prompt_token_count,
                 candidate_metadata=candidate_metadata, external_request_id=external_request_id,
@@ -1018,17 +1043,17 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
 
     def clear_request(self, request_id: str) -> dict[str, Any]:
         with self._alias_lock:
-            self._sync_gpu(self._request_aliases.get(request_id, request_id), release=True)
+            self._sync_device_engine(self._request_aliases.get(request_id, request_id), release=True)
             return super().clear_request(request_id)
 
     def clear_all(self) -> dict[str, Any]:
         with self._alias_lock:
-            self._sync_gpu(release=True, all_slots=True)
+            self._sync_device_engine(release=True, all_slots=True)
             return super().clear_all()
 
     def status(self) -> dict[str, Any]:
         with self._alias_lock:
-            self._sync_gpu(release=False, all_slots=True)
+            self._sync_device_engine(release=False, all_slots=True)
             return super().status()
 
     def _collect_updates(
@@ -1163,8 +1188,8 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
                     pass
         return result
 
-    def apply_v2(self, runner: Any, input_batch: Any, result: Any) -> Any:
-        """Overlay D3 boundary drafts onto vLLM V2 (0.34+) speculator output."""
+    def apply_speculator(self, runner: Any, input_batch: Any, result: Any) -> Any:
+        """Overlay D3 boundary drafts onto ``runner.speculator.propose`` output."""
         if result is None or not self.store.has_active_requests:
             return result
         request_ids = getattr(input_batch, "req_ids", None)
@@ -1195,12 +1220,12 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
             matched_rows.append((batch_index, request_id, int(state_idx)))
         if not matched_rows:
             return result
-        tokens_buf = getattr(all_token_ids, "gpu", all_token_ids)
-        total_len_buf = getattr(total_len, "gpu", total_len)
+        tokens_buf = _device_buffer(all_token_ids)
+        total_len_buf = _device_buffer(total_len)
         with self._alias_lock:
-            gpu_engine = self._get_gpu_engine(result)
-            if gpu_engine is not None:
-                matched_rows = gpu_engine.apply(
+            device_engine = self._get_device_engine(result)
+            if device_engine is not None:
+                matched_rows = device_engine.apply(
                     store,
                     matched_rows,
                     tokens_buf,
@@ -1212,7 +1237,11 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
                     return result
         state_indices = [state_idx for _, _, state_idx in matched_rows]
         if hasattr(total_len_buf, "tolist"):
-            lengths = total_len_buf[state_indices].tolist()
+            if len(state_indices) == 1:
+                idx0 = state_indices[0]
+                lengths = total_len_buf[idx0 : idx0 + 1].tolist()
+            else:
+                lengths = total_len_buf[state_indices].tolist()
         else:
             lengths = [int(total_len_buf[idx]) for idx in state_indices]
         plans = store.plan_batch_reads(
@@ -1224,21 +1253,26 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
         )
         if not plans:
             return result
-        is_device_tokens = (
-            getattr(getattr(tokens_buf, "device", None), "type", "cpu") != "cpu"
-            and callable(getattr(tokens_buf, "tolist", None))
+        is_device_tokens = _is_accelerator_tensor(tokens_buf) and callable(
+            getattr(tokens_buf, "tolist", None)
         )
         sliced_rows: list[Sequence[int]] = []
         if is_device_tokens:
             try:
                 import torch
 
-                non_empty_slices = [
-                    tokens_buf[matched_rows[pos][2], lo:hi]
-                    for pos, _, lo, hi, _ in plans
-                    if hi > lo
-                ]
-                flat = torch.cat(non_empty_slices, dim=0).tolist() if non_empty_slices else []
+                with torch.inference_mode():
+                    non_empty_slices = [
+                        tokens_buf[matched_rows[pos][2], lo:hi]
+                        for pos, _, lo, hi, _ in plans
+                        if hi > lo
+                    ]
+                    if not non_empty_slices:
+                        flat = []
+                    elif len(non_empty_slices) == 1:
+                        flat = non_empty_slices[0].tolist()
+                    else:
+                        flat = torch.cat(non_empty_slices, dim=0).tolist()
                 cursor = 0
                 for _, _, lo, hi, _ in plans:
                     span = max(0, hi - lo)
