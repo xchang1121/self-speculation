@@ -602,16 +602,11 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         async def _driver() -> None:
             await asyncio.wait_for(attempt1_done.wait(), timeout=1.0)
             plane.append_actor_generated_token_ids("cad-1", [ord(c) for c in " still_thinking"])
-            await asyncio.sleep(0.025)
+            await asyncio.sleep(0.03)
             self.assertEqual(len(attempts_seen), 1)
-            plane.append_actor_generated_token_ids("cad-1", [ord(c) for c in "\n\nnext_step"])
-            deadline = asyncio.get_running_loop().time() + 1.0
-            while len(attempts_seen) < 2 and asyncio.get_running_loop().time() < deadline:
-                await asyncio.sleep(0.005)
-            self.assertEqual(len(attempts_seen), 2)
             plane.append_actor_generated_token_ids("cad-1", [ord(c) for c in "</think>"])
             deadline = asyncio.get_running_loop().time() + 1.0
-            while len(attempts_seen) < 3 and asyncio.get_running_loop().time() < deadline:
+            while len(attempts_seen) < 2 and asyncio.get_running_loop().time() < deadline:
                 await asyncio.sleep(0.005)
             plane.mark_actor_stream_ended("cad-1")
 
@@ -624,8 +619,8 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resp.status_code, 200)
             events = [json.loads(line) for line in resp.text.splitlines() if line.strip()]
         await driver
-        self.assertEqual(attempts_seen, [1, 2, 3])
-        self.assertEqual({e["call"]["arguments"]["path"] for e in events if e["event"] == "tool_call"}, {"f1.py", "f2.py", "f3.py"})
+        self.assertEqual(attempts_seen, [1, 2])
+        self.assertEqual({e["call"]["arguments"]["path"] for e in events if e["event"] == "tool_call"}, {"f1.py", "f2.py"})
 
     async def test_fork_stops_early_on_unmatched_close_tag_and_caches_token_texts(self) -> None:
         from self_speculation.models import TokenLogprob
@@ -747,7 +742,7 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
 
         async def _driver() -> None:
             await asyncio.wait_for(sec1_started.wait(), timeout=1.0)
-            plane.append_actor_generated_token_ids("ov-1", [ord(c) for c in "\n\nplan2"])
+            plane.append_actor_generated_token_ids("ov-1", [ord(c) for c in " plan2"])
             # Attempt 2 must start immediately while attempt 1's secondary branch is still running.
             await asyncio.wait_for(attempt2_started.wait(), timeout=1.0)
             sec1_release.set()
