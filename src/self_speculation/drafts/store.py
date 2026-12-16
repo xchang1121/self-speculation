@@ -80,8 +80,20 @@ def _common_prefix_slice(
     limit = min(length, len(candidate))
     if limit <= 0:
         return 0
-    if limit == 1 and isinstance(sequence, (list, tuple)):
-        return 1 if sequence[start - offset] == candidate[0] else 0
+    if limit == 1:
+        return 1 if int(sequence[start - offset]) == candidate[0] else 0
+    if _np is not None and isinstance(sequence, _np.ndarray):
+        rel = start - offset
+        if limit <= 8:
+            matched = 0
+            while matched < limit and int(sequence[rel + matched]) == candidate[matched]:
+                matched += 1
+            return matched
+        win = sequence[rel : rel + limit]
+        for i in range(limit):
+            if int(win[i]) != candidate[i]:
+                return i
+        return limit
     window = _slice_ints(sequence, start, start + limit, offset=offset)
     matched = 0
     while matched < limit and window[matched] == candidate[matched]:

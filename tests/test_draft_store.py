@@ -94,6 +94,16 @@ class BoundaryDraftStoreTest(unittest.TestCase):
         assert outcome is not None
         self.assertEqual((outcome.proposed_tokens, outcome.accepted_tokens), (5, 5))
 
+        try:
+            import numpy as np
+        except ImportError:
+            return
+        store.register_bundle(DraftBundle("np", (_draft("np", tokens=(20, 21, 22, 23, 24), boundary=(10, 11)),)))
+        np_seq = np.array([90, 91, 10, 11, 20, 21], dtype=np.int32)
+        np_prop = store.offer("np", np_seq)
+        assert np_prop is not None
+        self.assertEqual(np_prop.token_ids, (22, 23, 24))
+
     def test_offer_batch_and_external_sync(self) -> None:
         store = BoundaryDraftStore(max_draft_tokens=4)
         store.register_bundle(DraftBundle("a", (_draft("a", tokens=(20, 21, 22), boundary=(10,)),)))

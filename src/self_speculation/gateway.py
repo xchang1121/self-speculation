@@ -410,7 +410,7 @@ def create_gateway_app(
             return text
         cached = base_str_len_cache.get(req.request_id)
         if cached is None or cached[0] != text:
-            base_str_len_cache[req.request_id] = (text, len(encode_draft(text)))
+            base_str_len_cache[req.request_id] = (text, -1)
             if len(base_str_len_cache) > config.max_prompt_length_cache:
                 del base_str_len_cache[next(iter(base_str_len_cache))]
         return text
@@ -418,10 +418,15 @@ def create_gateway_app(
     def count_prompt(req: Any) -> int:
         if (ids := req.extra.get("prompt_token_ids")) is not None:
             return len(ids)
-        cached = base_str_len_cache.get(req.parent_request_id or req.request_id)
+        base_id = req.parent_request_id or req.request_id
+        cached = base_str_len_cache.get(base_id)
         if cached is not None and req.prompt and req.prompt.startswith(cached[0]):
+            base_len = cached[1]
+            if base_len < 0:
+                base_len = len(encode_draft(cached[0]))
+                base_str_len_cache[base_id] = (cached[0], base_len)
             tail = req.prompt[len(cached[0]) :]
-            return cached[1] + (len(encode_draft(tail)) if tail else 0)
+            return base_len + (len(encode_draft(tail)) if tail else 0)
         return len(encode_draft(req.prompt or ""))
 
     owns_proxy_client = proxy_client is None
@@ -1309,9 +1314,24 @@ def create_gateway_app(
                                                     obj.pop("prompt_text", None)
                                                     line = b"data: " + json_dumps_bytes(obj) + b"\n"
                                             choices = obj.get("choices")
-                                            if choices and isinstance(choices[0], dict) and (tids := choices[0].get("token_ids")):
-                                                control_plane.append_actor_generated_token_ids(req_id, tids)
-                                            if not prefill_signaled:
+                                            choice0 = choices[0] if choices and isinstance(choices[0], dict) else None
+                                            has_payload_output = False
+                                            if choice0 is not None:
+                                                if tids := choice0.get("token_ids"):
+                                                    control_plane.append_actor_generated_token_ids(req_id, tids)
+                                                    has_payload_output = True
+                                                else:
+                                                    delta = choice0.get("delta")
+                                                    if isinstance(delta, dict) and any(
+                                                        delta.get(k) for k in ("content", "reasoning_content", "reasoning", "reasoning_text", "tool_calls")
+                                                    ):
+                                                        has_payload_output = True
+                                                if choice0.get("finish_reason") is not None:
+                                                    has_payload_output = True
+                                            if not prefill_signaled and (
+                                                has_payload_output
+                                                or (not injected_return_token_ids and not (parsed_body or {}).get("return_token_ids"))
+                                            ):
                                                 control_plane.mark_actor_prefill_ready(req_id)
                                                 prefill_signaled = True
                                     except Exception:

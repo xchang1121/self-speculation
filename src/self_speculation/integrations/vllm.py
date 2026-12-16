@@ -544,7 +544,7 @@ def install_vllm_http_routes(
     prefix: str = "/self-speculation",
     timeout: float | None = 30.0,
     registration_wait_timeout: float = 1.0,
-    registration_retry_interval: float = 0.01,
+    registration_retry_interval: float = 0.002,
     max_candidate_count: int = 64,
     max_candidate_draft_tokens: int = 256,
 ) -> bool:
@@ -617,6 +617,7 @@ def install_vllm_http_routes(
     async def when_request_active(callback: Callable[[], Awaitable[Any]]) -> Any:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + registration_wait_timeout
+        interval = registration_retry_interval
         while True:
             try:
                 return await callback()
@@ -624,7 +625,8 @@ def install_vllm_http_routes(
                 remaining = deadline - loop.time()
                 if remaining <= 0:
                     raise
-                await asyncio.sleep(min(registration_retry_interval, remaining))
+                await asyncio.sleep(min(interval, remaining))
+                interval = min(0.01, interval * 1.5)
 
     def request_from_payload(payload: Mapping[str, Any]) -> DraftRequest:
         boundary_payload = payload.get("boundary")
@@ -1207,7 +1209,7 @@ class VLLMBoundaryOverlay(_VLLMDraftState):
         store = self.store
         req_dict = store._requests
         for index, raw_id in enumerate(request_ids):
-            request_id = raw_id if isinstance(raw_id, str) else str(raw_id)
+            request_id = raw_id if type(raw_id) is str else str(raw_id)
             if request_id not in req_dict:
                 continue
             if check_sampled and not sampled_token_ids[index]:

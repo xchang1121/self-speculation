@@ -293,6 +293,80 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
             rec = await p.fork({"request_id": req_id, "snapshot": {"generated_text": "thinking"}, "options": {"actor_profile": "qwen4_xml"}})
             self.assertTrue(rec.registered)
 
+        # In-flight fork continues when Actor merges '=b' into one BPE token vs forced '=' + 'bash'.
+        bpe_vocab = {
+            "</think>": [900],
+            "<tool_call>": [901],
+            "\n": [198],
+            "<": [27],
+            "function": [1628],
+            "=": [28],
+            "=b": [21402],
+            "ash": [956],
+            "bash": [1234],
+            "read": [1235],
+            "</tool_call>": [902],
+        }
+        bpe_id_to_str = {ids[0]: s for s, ids in bpe_vocab.items() if len(ids) == 1}
+
+        def bpe_tok(text: str):
+            out: list[int] = []
+            i = 0
+            keys = sorted(bpe_vocab, key=len, reverse=True)
+            while i < len(text):
+                for k in keys:
+                    if text.startswith(k, i):
+                        out.extend(bpe_vocab[k])
+                        i += len(k)
+                        break
+                else:
+                    out.append(5000 + ord(text[i]))
+                    i += 1
+            return out
+
+        def bpe_dec(ids):
+            return "".join(bpe_id_to_str.get(int(t), chr(int(t) - 5000) if int(t) >= 5000 else "") for t in ids)
+
+        eng_match = FakeEngine([
+            StreamChunk(text="bash", token_ids=bpe_tok("bash")),
+            StreamChunk(text="><parameter=command>pwd</parameter></function></tool_call>", token_ids=bpe_tok("><parameter=command>pwd</parameter></function></tool_call>"), finish_reason="stop", usage={"cache_read_tokens": 20}),
+        ])
+        p_match = SelfSpeculationControlPlane(
+            FakeFeedback(),
+            CandidateBundleBuilder(bpe_tok, max_draft_tokens=128),
+            fork_runner=SnapshotForkRunner(engine=eng_match, tokenizer=bpe_tok, token_decoder=bpe_dec, prewarm_wait_s=0.0),
+        )
+        eng_match.on_chunk = lambda idx, _req: (
+            p_match.append_actor_generated_token_ids("bpe-match", [900, 198, 901, 198, 27, 1628, 21402, 956])
+            if idx == 0 else None
+        )
+        p_match.register_actor_context("bpe-match", {"model": "Qwen/Qwen3.6-35B-A3B", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "bash"}}]}, wait_for_prefill=True)
+        p_match.register_actor_token_ids("bpe-match", bpe_tok("abc<think>\n"), prompt_text="abc<think>\n")
+        p_match.append_actor_generated_token_ids("bpe-match", bpe_tok("thinking"))
+        rec_match = await p_match.fork({"request_id": "bpe-match", "snapshot": {"generated_text": "thinking"}, "options": {"actor_profile": "qwen35_xml"}})
+        self.assertTrue(rec_match.registered)
+
+        # True divergence after BPE split ('read' vs '=bash') still supersedes immediately.
+        eng_div = FakeEngine([
+            StreamChunk(text="read", token_ids=bpe_tok("read")),
+            StreamChunk(text="><parameter=path>x</parameter></function></tool_call>", token_ids=bpe_tok("><parameter=path>x</parameter></function></tool_call>"), finish_reason="stop"),
+        ])
+        p_div = SelfSpeculationControlPlane(
+            FakeFeedback(),
+            CandidateBundleBuilder(bpe_tok, max_draft_tokens=128),
+            fork_runner=SnapshotForkRunner(engine=eng_div, tokenizer=bpe_tok, token_decoder=bpe_dec, prewarm_wait_s=0.0),
+        )
+        eng_div.on_chunk = lambda idx, _req: (
+            p_div.append_actor_generated_token_ids("bpe-div", [900, 198, 901, 198, 27, 1628, 21402, 956])
+            if idx == 1 else None
+        )
+        p_div.register_actor_context("bpe-div", {"model": "Qwen/Qwen3.6-35B-A3B", "messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": {"name": "read"}}]}, wait_for_prefill=True)
+        p_div.register_actor_token_ids("bpe-div", bpe_tok("abc<think>\n"), prompt_text="abc<think>\n")
+        p_div.append_actor_generated_token_ids("bpe-div", bpe_tok("thinking"))
+        with self.assertRaisesRegex(ControlRequestClosedError, "superseded by actor tool call"):
+            await p_div.fork({"request_id": "bpe-div", "snapshot": {"generated_text": "thinking"}, "options": {"actor_profile": "qwen35_xml"}})
+        self.assertTrue(eng_div.closed)
+
     async def test_plan_kv_shared_chat_request_reuses_actor_prefix(self) -> None:
         engine = FakeEngine()
         plane, _ = self._plane(engine, token_decoder=lambda _ids: "<|im_start|>assistant\n<think>\n")
@@ -825,6 +899,72 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         before_saturated_feed = decode_calls
         self.assertEqual(early_sel.feed(5, "t5", math.log(0.51), {5: math.log(0.51), 6: math.log(0.49)}), [])
         self.assertEqual(decode_calls, before_saturated_feed)
+
+        # min_logprob drops near-zero-probability branches and stops tracking once cumulative mass crosses the bound.
+        gated = StreamingLogprobBranchSelector(counting_decode, limit=2, close_text="</tool_call>", min_logprob=-1.0)
+        self.assertEqual(gated.feed(1, "t1", math.log(0.20), {1: math.log(0.20), 2: math.log(0.05)}), [])
+        self.assertTrue(gated.saturated)
+        self.assertEqual(gated.finish(), [])
+
+    async def test_non_thinking_actor_prefix_sharing_and_concurrent_fork_branch_cap(self) -> None:
+        from self_speculation.models import TokenLogprob
+
+        # Non-thinking Actors also populate _prefix_id_cache and coalesce exact_ids without re-rendering.
+        engine = FakeEngine()
+        plane, _ = self._plane(engine, token_decoder=lambda _ids: "<|im_start|>assistant\n")
+        msgs = [{"role": "user", "content": "check bug"}]
+        tools = [{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}]
+        plane.register_actor_context("nt-1", {
+            "model": "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+            "messages": msgs,
+            "tools": tools,
+            "chat_template_kwargs": {"enable_thinking": False},
+        })
+        plane.register_actor_token_ids("nt-1", [11, 22, 33])
+        plan = plane.plan_kv_shared_chat_request(
+            {
+                "model": "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+                "messages": msgs,
+                "tools": tools,
+                "stream": True,
+                "tool_choice": "required",
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+            render_prompt=lambda *_a: "UNUSED",
+            encode_tokens=lambda s: [ord(c) for c in s[:4]],
+        )
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan["cache_mode"], "exact_ids")
+        self.assertEqual(plan["completion_body"]["prompt"][:3], [11, 22, 33])
+
+        # Under heavy concurrent active forks (>= 2 already active), secondary logprob branches are suppressed.
+        class _CountingEngine(FakeEngine):
+            def __init__(self) -> None:
+                super().__init__()
+                self.capabilities = EngineCapabilities(
+                    prompt=True, token_ids=True, logprobs=True, prefix_cache=True,
+                    cache_read_reporting=True, stop_str_in_output=True,
+                )
+
+            async def stream(self, request: InferenceRequest) -> AsyncIterator[StreamChunk]:
+                self.requests.append(request)
+                text = 'read","arguments":{"path":"a.py"}}\n</tool_call>'
+                tids = tuple(ord(c) for c in text)
+                lps = tuple(TokenLogprob(token=f"token_id:{t}", logprob=-0.5, top_logprobs={f"token_id:{ord('b')}": -0.6}) for t in tids)
+                yield StreamChunk(text=text, token_ids=tids, logprobs=lps, finish_reason="stop", usage={"cache_read_tokens": 12})
+
+        conc_eng = _CountingEngine()
+        conc_plane, _ = self._plane(conc_eng, token_decoder=lambda _ids: "<think>\n")
+        self._register_actor(conc_plane, "c3", base="p<think>\n", gen="x", model="m")
+        conc_plane.fork_runner._active_forks = 2
+        await conc_plane.fork(
+            {"request_id": "c3", "context": {}, "snapshot": {"attempt": 1}, "options": {"max_calls": 1}},
+            on_tool_call=lambda _c: None,
+        )
+        self.assertEqual(len(conc_eng.requests), 1)
+        self.assertNotIn("logprobs", conc_eng.requests[0].extra)
+        self.assertEqual(conc_plane.fork_runner._active_forks, 2)
+        conc_plane.fork_runner._active_forks = 0
 
     async def test_fork_async_feedback_submits_first_call_before_trailing_eof_without_duplicate(self) -> None:
         release_tail = asyncio.Event()

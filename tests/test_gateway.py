@@ -520,6 +520,42 @@ class GatewayTest(unittest.TestCase):
             _cp.plan_kv_shared_chat_request(peer_payload, render_prompt=lambda m, t, kw: "peer-prompt", encode_tokens=lambda s: [ord(c) for c in s], prefix_sig=peer_sig)
             self.assertTrue(_cp.has_cached_prefix(peer_sig))
 
+            # An initial empty role SSE delta does not wake prefill_ready prematurely before prompt_token_ids arrives.
+            def split_header_handler(request: httpx.Request) -> httpx.Response:
+                if request.url.path == "/v1/chat/completions":
+                    p_ids = [ord(c) for c in "[thinking=True|tools=1]user:role-first<think>\n"]
+                    sse = (
+                        f'data: {json.dumps({"id": "c-role", "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}}]})}\n\n'
+                        f'data: {json.dumps({"id": "c-role", "prompt_token_ids": p_ids, "choices": [{"index": 0, "delta": {"content": "ok"}, "token_ids": [111, 107]}]})}\n\n'
+                        "data: [DONE]\n\n"
+                    )
+                    return httpx.Response(200, stream=_AsyncSSEStream(sse.encode("utf-8")), headers={"content-type": "text/event-stream"})
+                return httpx.Response(404)
+
+            app5, cp5, _ = self._make_gateway(split_header_handler)
+            saw_ids_on_wake = False
+
+            async def _wait_role_prefill() -> None:
+                nonlocal saw_ids_on_wake
+                await cp5.fork_runner._wait_for_prewarmed_context("req-role", 2.0)
+                saw_ids_on_wake = cp5.fork_runner._actors["req-role"].prompt_ids is not None
+
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app5), base_url="http://test") as c5:
+                cp5.register_actor_context("req-role", {
+                    "model": "Qwen/Qwen3.5-35B-A3B", "stream": True,
+                    "messages": [{"role": "user", "content": "role-first"}], "tools": tools,
+                    "chat_template_kwargs": {"enable_thinking": True},
+                }, wait_for_prefill=True)
+                wait_r = asyncio.create_task(_wait_role_prefill())
+                resp_role = await c5.post("/v1/chat/completions", json={
+                    "model": "Qwen/Qwen3.5-35B-A3B", "request_id": "req-role", "stream": True,
+                    "messages": [{"role": "user", "content": "role-first"}], "tools": tools,
+                    "chat_template_kwargs": {"enable_thinking": True},
+                })
+                self.assertEqual(resp_role.status_code, 200)
+                await asyncio.wait_for(wait_r, timeout=1.0)
+            self.assertTrue(saw_ids_on_wake)
+
         asyncio.run(_run())
 
 

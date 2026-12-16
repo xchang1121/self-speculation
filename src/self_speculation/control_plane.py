@@ -65,6 +65,7 @@ INCREMENTAL_TOKENIZE_CHARS_PER_TOKEN_ESTIMATE = 3
 MAX_PREFIX_RING_PER_KEY = 4
 FORK_BRANCH_TOP_LOGPROBS = 5
 FORK_MAX_SECONDARY_BRANCHES = 2
+DEFAULT_MIN_BRANCH_LOGPROB = -2.302585
 GREEDY_ALT_MAX_LOGPROB = -math.log(2.0)
 NON_ACTIONABLE_BRANCH_MARKERS = ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>", "</tool_call>", "</function>")
 
@@ -348,10 +349,13 @@ class SnapshotForkRunner:
     token_decoder: Any = None
     max_cached_bases: int = 256
     prewarm_wait_s: float = 0.0
+    max_secondary_branches: int = FORK_MAX_SECONDARY_BRANCHES
+    min_branch_logprob: float | None = DEFAULT_MIN_BRANCH_LOGPROB
     draft_cache: DraftBuildCache | None = None
     _actors: dict[str, _ActorCacheEntry] = field(default_factory=dict, init=False, repr=False)
     _token_seq_cache: dict[str, tuple[int, ...]] = field(default_factory=dict, init=False, repr=False)
     _token_text_cache: dict[int, str] = field(default_factory=dict, init=False, repr=False)
+    _active_forks: int = field(default=0, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.max_draft_tokens <= 0:
@@ -724,6 +728,72 @@ class SnapshotForkRunner:
         profile_renderer = self.prompt_renderers.get(resolution.profile.prompt_renderer) if resolution is not None else None
         entry = self._actors.get(request_id)
         actor_prompt_ids = entry.prompt_ids if (entry is not None and actor_request.prompt is None) else None
+        effective_branch_limit = max(0, self.max_secondary_branches)
+        if effective_branch_limit > 0:
+            active_now = self._active_forks
+            if active_now >= 2:
+                effective_branch_limit = 0
+            elif active_now == 1:
+                effective_branch_limit = min(effective_branch_limit, 1)
+        self._active_forks += 1
+        try:
+            return await self._run_inner(
+                payload=payload,
+                request_id=request_id,
+                context=context,
+                options=options,
+                fork_started_at=fork_started_at,
+                build_started_at=build_started_at,
+                prefill_wait_ms=prefill_wait_ms,
+                actor_request=actor_request,
+                snapshot=snapshot,
+                probe_attempt=probe_attempt,
+                resolution=resolution,
+                format_name=format_name,
+                forced_prefix=forced_prefix,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                profile_renderer=profile_renderer,
+                entry=entry,
+                actor_prompt_ids=actor_prompt_ids,
+                branch_limit=effective_branch_limit,
+                on_tool_call=on_tool_call,
+                on_tool_call_event=on_tool_call_event,
+                on_first_draft=on_first_draft,
+                on_secondary_draft=on_secondary_draft,
+                on_secondary_task=on_secondary_task,
+            )
+        finally:
+            self._active_forks = max(0, self._active_forks - 1)
+
+    async def _run_inner(
+        self,
+        *,
+        payload: Mapping[str, Any],
+        request_id: str,
+        context: Mapping[str, Any],
+        options: Mapping[str, Any],
+        fork_started_at: float,
+        build_started_at: float,
+        prefill_wait_ms: float,
+        actor_request: InferenceRequest,
+        snapshot: StreamSnapshot,
+        probe_attempt: int,
+        resolution: ProfileResolution | None,
+        format_name: str,
+        forced_prefix: str | None,
+        max_tokens: int,
+        temperature: float,
+        profile_renderer: PromptRenderer | None,
+        entry: _ActorCacheEntry | None,
+        actor_prompt_ids: list[int] | None,
+        branch_limit: int,
+        on_tool_call: Callable[[ToolCall], None] | None,
+        on_tool_call_event: Callable[[ToolCall, str, int], None] | None,
+        on_first_draft: Callable[[DraftRequest], None] | None,
+        on_secondary_draft: Callable[[DraftRequest], None] | None,
+        on_secondary_task: Callable[[asyncio.Task[tuple[DraftRequest, ...]]], None] | None,
+    ) -> DraftRequest:
         if actor_prompt_ids is not None and entry is not None and self.token_decoder is not None:
             if entry.prompt_text is not None:
                 base_prompt = entry.prompt_text
@@ -772,6 +842,7 @@ class SnapshotForkRunner:
         boundary_ids: tuple[int, ...] = ()
         call_close_ids: tuple[int, ...] = ()
         fork_tc_ids: list[int] = []
+        fork_tc_text_parts: list[str] = []
         track_tc_prefix = False
         actor_close_pos = -1
         actor_boundary_pos = -1
@@ -814,6 +885,9 @@ class SnapshotForkRunner:
                 b_idx = _find_subsequence(suffix_ids, boundary_ids)
                 if b_idx >= 0:
                     fork_tc_ids = list(suffix_ids[b_idx + len(boundary_ids) :])
+                    b_text_idx = suffix_text.find(continuation.boundary)
+                    if b_text_idx >= 0:
+                        fork_tc_text_parts.append(suffix_text[b_text_idx + len(continuation.boundary) :])
                     track_tc_prefix = True
             base_prompt_token_ids = [*actor_prompt_ids, *gen_ids, *suffix_ids]
             extra["prompt_token_ids"] = base_prompt_token_ids
@@ -833,7 +907,8 @@ class SnapshotForkRunner:
             base_prompt_token_ids = []
 
         collect_logprobs = (
-            used_exact_token_ids
+            branch_limit > 0
+            and used_exact_token_ids
             and self.engine.capabilities.logprobs
             and self.token_decoder is not None
             and temperature == 0.0
@@ -940,8 +1015,9 @@ class SnapshotForkRunner:
         branch_selector = (
             StreamingLogprobBranchSelector(
                 _decode_single_sync,
-                limit=FORK_MAX_SECONDARY_BRANCHES,
+                limit=branch_limit,
                 close_text=close_text,
+                min_logprob=self.min_branch_logprob,
             )
             if collect_logprobs
             else None
@@ -1028,14 +1104,15 @@ class SnapshotForkRunner:
 
         def _launch_secondary_branches(branches: Sequence[tuple[int, int, str]]) -> None:
             if (
-                not branches
+                branch_limit <= 0
+                or not branches
                 or not base_prompt_token_ids
                 or actor_boundary_pos >= 0
                 or self._actors.get(request_id) is None
             ):
                 return
             for pos, alt_id, _alt_text in branches:
-                if len(secondary_tasks) >= FORK_MAX_SECONDARY_BRANCHES:
+                if len(secondary_tasks) >= branch_limit:
                     break
                 branch_idx = len(secondary_tasks)
                 prefix_toks = [*primary_token_ids[:pos], alt_id]
@@ -1067,10 +1144,45 @@ class SnapshotForkRunner:
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
 
+        async def _tc_prefix_diverged(actor_tc_tail: Sequence[int]) -> bool:
+            """Check divergence across BPE token boundaries using text when token_decoder is faithful.
+
+            For example, a forced suffix ending at '<function=' tokenizes '=' separately,
+            whereas the Actor can emit '=b' as a single merged token for '<function=bash'.
+            """
+            common = min(len(actor_tc_tail), len(fork_tc_ids))
+            if common > 0 and fork_tc_ids[:common] == list(actor_tc_tail[:common]):
+                return False
+            if self.token_decoder is None:
+                return True
+            fork_text = "".join(fork_tc_text_parts)
+            dec_actor = self.token_decoder(list(actor_tc_tail))
+            if inspect.isawaitable(dec_actor):
+                dec_actor = await dec_actor
+            actor_text = str(dec_actor or "")
+            dec_fork = self.token_decoder(fork_tc_ids)
+            if inspect.isawaitable(dec_fork):
+                dec_fork = await dec_fork
+            fork_id_text = str(dec_fork or "")
+            # Detect stub/constant test token_decoders that ignore input IDs (e.g. always return "<think>\n").
+            prefix_probe = min(len(fork_text), len(fork_id_text), 4)
+            if prefix_probe > 0 and fork_id_text[:prefix_probe] != fork_text[:prefix_probe]:
+                return True
+            if not actor_text and actor_tc_tail:
+                return True
+            cmp_fork = fork_id_text or fork_text
+            if not cmp_fork:
+                return False
+            common_chars = min(len(actor_text), len(cmp_fork))
+            return cmp_fork[:common_chars] != actor_text[:common_chars]
+
         try:
             async for chunk in iterator:
-                if track_tc_prefix and chunk.token_ids:
-                    fork_tc_ids.extend(chunk.token_ids)
+                if track_tc_prefix:
+                    if chunk.token_ids:
+                        fork_tc_ids.extend(chunk.token_ids)
+                    if chunk.text:
+                        fork_tc_text_parts.append(chunk.text)
                 if (
                     branch_selector is not None
                     and not branch_selector.saturated
@@ -1128,10 +1240,9 @@ class SnapshotForkRunner:
                                 superseded = True
                             else:
                                 actor_tc_tail = live_gen_ids[actor_boundary_pos + len(boundary_ids) :]
-                                common = min(len(actor_tc_tail), len(fork_tc_ids))
                                 superseded = (
                                     (bool(call_close_ids) and _find_subsequence(actor_tc_tail, call_close_ids) >= 0)
-                                    or (common > 0 and fork_tc_ids[:common] != actor_tc_tail[:common])
+                                    or await _tc_prefix_diverged(actor_tc_tail)
                                 )
                             if superseded:
                                 if decoded:
@@ -1633,29 +1744,31 @@ class SelfSpeculationControlPlane:
             return False
         ok = bool(self.fork_runner.register_actor_context(n, provider_payload, wait_for_prefill=wait_for_prefill))
         if ok and isinstance(provider_payload, Mapping):
-            if _is_thinking_enabled(provider_payload):
-                model = str(provider_payload.get("model") or "").strip()
-                if model:
-                    kw = _extract_template_kwargs(provider_payload)
-                    kw_bytes = json_dumps_bytes(kw, sort_keys=True)
+            model = str(provider_payload.get("model") or "").strip()
+            thinking_enabled = _is_thinking_enabled(provider_payload)
+            if model:
+                kw = _extract_template_kwargs(provider_payload)
+                kw_bytes = json_dumps_bytes(kw, sort_keys=True)
+                if thinking_enabled or model not in self._actor_thinking_kwargs:
                     self._actor_thinking_kwargs[model] = kw
                     self._actor_thinking_kw_bytes[model] = kw_bytes
-                    self._actor_req_kwargs[n] = (kw, kw_bytes)
-                    if (sig := _chat_prefix_signature(provider_payload)) is not None:
-                        prefix_key = (sig[0], sig[1], kw_bytes)
-                        self._actor_req_prefix_key[n] = prefix_key
-                        if (root := _conversation_root_key(provider_payload)) is not None:
-                            self._actor_req_root[n] = root
+                self._actor_req_kwargs[n] = (kw, kw_bytes)
+                if (sig := _chat_prefix_signature(provider_payload)) is not None:
+                    prefix_key = (sig[0], sig[1], kw_bytes)
+                    self._actor_req_prefix_key[n] = prefix_key
+                    if (root := _conversation_root_key(provider_payload)) is not None:
+                        self._actor_req_root[n] = root
+                        if thinking_enabled or root not in self._conversation_root_kwargs:
                             _lru_put(self._conversation_root_kwargs, root, (kw, kw_bytes), MAX_CACHED_ACTOR_PROMPTS)
-                        if wait_for_prefill and prefix_key not in self._warmed_prefix_keys and not self.has_warm_conversation_root(provider_payload):
-                            self._actor_sig_prefill.setdefault(prefix_key, asyncio.Event())
-                        while len(self._actor_req_prefix_key) > MAX_INFLIGHT_ACTOR_REQUESTS:
-                            evicted_req = next(iter(self._actor_req_prefix_key))
-                            evicted_key = self._actor_req_prefix_key.pop(evicted_req)
-                            self._actor_req_kwargs.pop(evicted_req, None)
-                            self._actor_req_root.pop(evicted_req, None)
-                            if (ev := self._actor_sig_prefill.pop(evicted_key, None)) is not None:
-                                ev.set()
+                    if wait_for_prefill and prefix_key not in self._warmed_prefix_keys and not self.has_warm_conversation_root(provider_payload):
+                        self._actor_sig_prefill.setdefault(prefix_key, asyncio.Event())
+                    while len(self._actor_req_prefix_key) > MAX_INFLIGHT_ACTOR_REQUESTS:
+                        evicted_req = next(iter(self._actor_req_prefix_key))
+                        evicted_key = self._actor_req_prefix_key.pop(evicted_req)
+                        self._actor_req_kwargs.pop(evicted_req, None)
+                        self._actor_req_root.pop(evicted_req, None)
+                        if (ev := self._actor_sig_prefill.pop(evicted_key, None)) is not None:
+                            ev.set()
             elif (root := _conversation_root_key(provider_payload)) is not None:
                 self._warmed_conversation_roots.pop(root, None)
                 self._conversation_root_kwargs.pop(root, None)
@@ -3046,6 +3159,7 @@ class StreamingLogprobBranchSelector:
         "_limit",
         "_close_text",
         "_trim_close",
+        "_min_logprob",
         "_cum_lp",
         "_step_texts",
         "_pos_best",
@@ -3056,12 +3170,19 @@ class StreamingLogprobBranchSelector:
     )
 
     def __init__(
-        self, decode_token: Any, *, limit: int, close_text: str = "", trim_close: bool = True
+        self,
+        decode_token: Any,
+        *,
+        limit: int,
+        close_text: str = "",
+        trim_close: bool = True,
+        min_logprob: float | None = None,
     ) -> None:
         self._decode_token = decode_token
         self._limit = max(0, int(limit))
         self._close_text = close_text
         self._trim_close = trim_close
+        self._min_logprob = min_logprob
         self._cum_lp = 0.0
         self._step_texts: list[str] = []
         self._pos_best: dict[int, tuple[float, int, int, str]] = {}
@@ -3089,7 +3210,15 @@ class StreamingLogprobBranchSelector:
 
     @property
     def saturated(self) -> bool:
-        return self._finished or self._emitted_count >= self._limit
+        return (
+            self._finished
+            or self._emitted_count >= self._limit
+            or (
+                self._min_logprob is not None
+                and bool(self._step_texts)
+                and (self._cum_lp + GREEDY_ALT_MAX_LOGPROB) < self._min_logprob
+            )
+        )
 
     def feed(
         self,
@@ -3109,6 +3238,9 @@ class StreamingLogprobBranchSelector:
         for alt_id, alt_lp in top_alts.items():
             if alt_id == chosen_id:
                 continue
+            joint_lp = self._cum_lp + float(alt_lp)
+            if self._min_logprob is not None and joint_lp < self._min_logprob:
+                continue
             alt_text = str(self._decode_token(alt_id) or "")
             if (
                 not alt_text
@@ -3117,7 +3249,7 @@ class StreamingLogprobBranchSelector:
                 or any(marker in alt_text for marker in NON_ACTIONABLE_BRANCH_MARKERS)
             ):
                 continue
-            step_alts.append((self._cum_lp + float(alt_lp), pos, alt_id, alt_text))
+            step_alts.append((joint_lp, pos, alt_id, alt_text))
         if step_alts:
             step_alts.sort(key=lambda item: item[0], reverse=True)
             self._pos_best[pos] = step_alts[0]
