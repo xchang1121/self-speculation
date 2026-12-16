@@ -556,14 +556,19 @@ class GatewayTest(unittest.TestCase):
                 await asyncio.wait_for(wait_r, timeout=1.0)
             self.assertTrue(saw_ids_on_wake)
 
-            # _apply_chat_template parses OpenAI stringified tool_call arguments for mapping-only Jinja templates.
+            # _apply_chat_template normalizes OpenAI text-only content part lists and stringified tool_call arguments.
             from self_speculation.gateway import _apply_chat_template
 
             seen_arg_types: list[type] = []
+            seen_contents: list[Any] = []
 
             class _MappingArgsTokenizer:
                 def apply_chat_template(self, messages, *, tools=None, tokenize=False, add_generation_prompt=True, **_kw):
                     for msg in messages:
+                        content = msg.get("content")
+                        seen_contents.append(content)
+                        if isinstance(content, list) and all(isinstance(p, dict) and p.get("type") == "text" for p in content):
+                            raise TypeError('can only concatenate str (not "list") to str')
                         for tc in msg.get("tool_calls") or ():
                             args = tc["function"]["arguments"]
                             seen_arg_types.append(type(args))
@@ -574,13 +579,13 @@ class GatewayTest(unittest.TestCase):
             rendered = _apply_chat_template(
                 _MappingArgsTokenizer(),
                 [
-                    {"role": "user", "content": "hi"},
+                    {"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "text", "text": " there"}]},
                     {
                         "role": "assistant",
                         "content": "",
                         "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": '{"path":"a.py"}'}}],
                     },
-                    {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                    {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "ok"}]},
                 ],
                 tools,
                 tokenize=False,
@@ -588,6 +593,7 @@ class GatewayTest(unittest.TestCase):
             )
             self.assertEqual(rendered, "ok")
             self.assertEqual(seen_arg_types, [dict])
+            self.assertEqual(seen_contents, ["hi there", "", "ok"])
 
         asyncio.run(_run())
 

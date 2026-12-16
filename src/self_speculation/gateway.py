@@ -288,11 +288,20 @@ class _GzipRequestDecompressionMiddleware:
 def _normalize_template_messages(messages: Sequence[Any]) -> list[Any]:
     out: list[Any] | None = None
     for idx, msg in enumerate(messages):
-        if (
-            isinstance(msg, Mapping)
-            and isinstance(raw_calls := msg.get("tool_calls"), Sequence)
-            and not isinstance(raw_calls, (str, bytes))
-        ):
+        if not isinstance(msg, Mapping):
+            continue
+        updates: dict[str, Any] | None = None
+        raw_content = msg.get("content")
+        if isinstance(raw_content, Sequence) and not isinstance(raw_content, (str, bytes)):
+            if all(
+                isinstance(part, Mapping)
+                and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
+                for part in raw_content
+            ):
+                updates = {"content": "".join(part["text"] for part in raw_content)}
+        raw_calls = msg.get("tool_calls")
+        if isinstance(raw_calls, Sequence) and not isinstance(raw_calls, (str, bytes)):
             new_calls: list[Any] | None = None
             for c_idx, tc in enumerate(raw_calls):
                 if (
@@ -309,9 +318,13 @@ def _normalize_template_messages(messages: Sequence[Any]) -> list[Any]:
                             new_calls = list(raw_calls)
                         new_calls[c_idx] = {**tc, "function": {**fn, "arguments": parsed_args}}
             if new_calls is not None:
-                if out is None:
-                    out = list(messages)
-                out[idx] = {**msg, "tool_calls": new_calls}
+                if updates is None:
+                    updates = {}
+                updates["tool_calls"] = new_calls
+        if updates is not None:
+            if out is None:
+                out = list(messages)
+            out[idx] = {**msg, **updates}
     return out if out is not None else list(messages)
 
 
@@ -513,6 +526,7 @@ def create_gateway_app(
             max_draft_tokens=config.max_draft_tokens,
             cache_policy=config.cache_policy,
             prewarm_wait_s=config.prewarm_wait_s,
+            default_chat_template=chat_tpl or None,
         )
 
         class _InstrumentedControlPlane(SelfSpeculationControlPlane):
@@ -591,7 +605,12 @@ def create_gateway_app(
 
         control_plane = _InstrumentedControlPlane(
             feedback,
-            CandidateBundleBuilder(encode_draft, max_candidates=config.max_candidates, max_draft_tokens=config.max_draft_tokens),
+            CandidateBundleBuilder(
+                encode_draft,
+                max_candidates=config.max_candidates,
+                max_draft_tokens=config.max_draft_tokens,
+                default_chat_template=chat_tpl or None,
+            ),
             fork_runner=fork_runner,
         )
 

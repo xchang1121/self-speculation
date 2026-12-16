@@ -43,6 +43,7 @@ class ParsersAndProfilesTest(unittest.TestCase):
     def test_profile_registry_and_qwen_prompt_rendering(self) -> None:
         registry = default_profile_registry()
         self.assertEqual(registry.resolve(model_name="Qwen/Qwen4-35B-A3B").profile.profile_id, "qwen4_xml")
+        self.assertEqual(registry.resolve(model_name="Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8").profile.profile_id, "qwen35_xml")
         self.assertEqual(registry.resolve(model_name="deepseek-ai/DeepSeek-V4").profile.profile_id, "deepseek_v4_dsml")
         self.assertTrue(is_qwen35_family("Qwen/Qwen3.5-35B-A3B"))
         prompt = render_qwen_json_tool_prompt(

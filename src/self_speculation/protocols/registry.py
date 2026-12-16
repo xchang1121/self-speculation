@@ -141,7 +141,7 @@ def default_profile_registry() -> ProfileRegistry:
         ),
         ToolCallProfile(
             "qwen35_xml", "qwen_xml", "qwen_xml", "native_tools", "<tool_call>", "<tool_call>\n<function=", "</tool_call>",
-            aliases=("qwen3.5_xml", "qwen_xml"), model_patterns=(r"qwen3\.[5-9]", r"qwen3_[5-9]", r"qwen3[5-9]"),
+            aliases=("qwen3.5_xml", "qwen_xml"), model_patterns=(r"qwen3\.[5-9]", r"qwen3_[5-9]", r"qwen3[5-9]", r"qwen3[-_.]coder"),
             template_markers=("<function=", "<parameter="), capabilities=d3, metadata={"family": "qwen3.5"},
         ),
         ToolCallProfile(

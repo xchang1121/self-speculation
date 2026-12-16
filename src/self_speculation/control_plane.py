@@ -142,6 +142,7 @@ class CandidateBundleBuilder:
         default_factory=default_tool_call_formatter_registry
     )
     max_cached_drafts: int = 512
+    default_chat_template: str | None = None
     draft_cache: DraftBuildCache = field(default_factory=lambda: DraftBuildCache(max_entries=512, max_boundaries=MAX_CACHED_BOUNDARIES))
 
     def __post_init__(self) -> None:
@@ -174,7 +175,7 @@ class CandidateBundleBuilder:
         resolution, format_name = _resolve_protocol(
             self.profile_registry, profile=requested_profile,
             model_name=str(model_payload.get("id") or "").strip() or None,
-            format_name=payload.get("format"), chat_template=_chat_template(payload),
+            format_name=payload.get("format"), chat_template=_chat_template(payload) or self.default_chat_template,
             default_format=self.default_format,
         )
         if not format_name:
@@ -350,6 +351,7 @@ class SnapshotForkRunner:
     max_cached_bases: int = 256
     prewarm_wait_s: float = 0.0
     max_secondary_branches: int = FORK_MAX_SECONDARY_BRANCHES
+    default_chat_template: str | None = None
     draft_cache: DraftBuildCache | None = None
     _actors: dict[str, _ActorCacheEntry] = field(default_factory=dict, init=False, repr=False)
     _token_seq_cache: dict[str, tuple[int, ...]] = field(default_factory=dict, init=False, repr=False)
@@ -545,7 +547,7 @@ class SnapshotForkRunner:
             profile=requested_profile,
             model_name=str(model_payload.get("id") or "").strip() or None,
             format_name=options.get("draft_format"),
-            chat_template=_chat_template(payload),
+            chat_template=_chat_template(payload) or self.default_chat_template,
             default_format=self.default_format,
         )
         boundary = (
@@ -717,7 +719,7 @@ class SnapshotForkRunner:
         requested_profile, _ = _requested_profile(options)
         resolution, format_name = _resolve_protocol(
             self.profile_registry, profile=requested_profile, model_name=actor_request.model,
-            format_name=options.get("draft_format"), chat_template=_chat_template(payload),
+            format_name=options.get("draft_format"), chat_template=_chat_template(payload) or self.default_chat_template,
             default_format=self.default_format,
         )
         if not format_name:
