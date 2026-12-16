@@ -448,10 +448,13 @@ def create_gateway_app(
                 timeout=config.fork_timeout_s,
             )
             owns_fork_engine = True
+        chat_tpl = getattr(tokenizer, "chat_template", "") or ""
+        prompt_renderers = {"qwen_json_tools": render_prompt_str} if "<function=" not in chat_tpl else {}
         fork_runner = SnapshotForkRunner(
             fork_engine,
             encode_draft,
             prompt_renderer=render_prompt_str,
+            prompt_renderers=prompt_renderers,
             token_decoder=lambda ids: tokenizer.decode(list(ids), skip_special_tokens=False),
             max_draft_tokens=config.max_draft_tokens,
             cache_policy=config.cache_policy,

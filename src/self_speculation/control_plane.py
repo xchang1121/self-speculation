@@ -722,14 +722,6 @@ class SnapshotForkRunner:
             raise ValueError("temperature must be non-negative")
 
         profile_renderer = self.prompt_renderers.get(resolution.profile.prompt_renderer) if resolution is not None else None
-        if (
-            actor_request.prompt is None
-            and resolution is not None
-            and resolution.profile.prompt_renderer not in {"configured_tools", "native_tools"}
-            and profile_renderer is None
-        ):
-            raise ValueError(f"tool-call profile {resolution.profile.profile_id!r} requires prompt renderer {resolution.profile.prompt_renderer!r}")
-
         entry = self._actors.get(request_id)
         actor_prompt_ids = entry.prompt_ids if (entry is not None and actor_request.prompt is None) else None
         if actor_prompt_ids is not None and entry is not None and self.token_decoder is not None:
@@ -741,6 +733,15 @@ class SnapshotForkRunner:
                     decoded_tail = await decoded_tail
                 base_prompt = entry.prompt_text = str(decoded_tail or "")
         else:
+            if (
+                actor_request.prompt is None
+                and resolution is not None
+                and resolution.profile.prompt_renderer not in {"configured_tools", "native_tools"}
+                and profile_renderer is None
+            ):
+                raise ValueError(
+                    f"tool-call profile {resolution.profile.profile_id!r} requires prompt renderer {resolution.profile.prompt_renderer!r}"
+                )
             renderer_key = resolution.profile.prompt_renderer if (resolution is not None and profile_renderer is not None) else "__default__"
             base_prompt = await self._render_base_cached(
                 actor_request, renderer=profile_renderer or self.prompt_renderer, renderer_key=renderer_key
