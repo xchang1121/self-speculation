@@ -900,16 +900,10 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(early_sel.feed(5, "t5", math.log(0.51), {5: math.log(0.51), 6: math.log(0.49)}), [])
         self.assertEqual(decode_calls, before_saturated_feed)
 
-        # min_logprob drops near-zero-probability branches and stops tracking once cumulative mass crosses the bound.
-        gated = StreamingLogprobBranchSelector(counting_decode, limit=2, close_text="</tool_call>", min_logprob=-1.0)
-        self.assertEqual(gated.feed(1, "t1", math.log(0.20), {1: math.log(0.20), 2: math.log(0.05)}), [])
-        self.assertTrue(gated.saturated)
-        self.assertEqual(gated.finish(), [])
-
-    async def test_non_thinking_actor_prefix_sharing_and_concurrent_fork_branch_cap(self) -> None:
+    async def test_non_thinking_actor_prefix_sharing_and_branch_limit(self) -> None:
         from self_speculation.models import TokenLogprob
 
-        # Non-thinking Actors also populate _prefix_id_cache and coalesce exact_ids without re-rendering.
+        # Non-thinking Actors (including callers omitting enable_thinking=False) also populate _prefix_id_cache and coalesce exact_ids.
         engine = FakeEngine()
         plane, _ = self._plane(engine, token_decoder=lambda _ids: "<|im_start|>assistant\n")
         msgs = [{"role": "user", "content": "check bug"}]
@@ -928,7 +922,6 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
                 "tools": tools,
                 "stream": True,
                 "tool_choice": "required",
-                "chat_template_kwargs": {"enable_thinking": False},
             },
             render_prompt=lambda *_a: "UNUSED",
             encode_tokens=lambda s: [ord(c) for c in s[:4]],
@@ -937,7 +930,85 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan["cache_mode"], "exact_ids")
         self.assertEqual(plan["completion_body"]["prompt"][:3], [11, 22, 33])
 
-        # Under heavy concurrent active forks (>= 2 already active), secondary logprob branches are suppressed.
+        # Stalled primary fork wakes immediately when Actor diverges or closes without waiting for next chunk.
+        fork_cancelled = asyncio.Event()
+        stalled_started = asyncio.Event()
+
+        class StalledDivergeEngine(FakeEngine):
+            async def stream(self, request: InferenceRequest) -> AsyncIterator[StreamChunk]:
+                self.requests.append(request)
+                part = 'bash","arguments":{"command":"ls"'
+                tids = tuple(ord(c) for c in part)
+                yield StreamChunk(text=part, token_ids=tids, usage={"cache_read_tokens": 12})
+                stalled_started.set()
+                try:
+                    await asyncio.sleep(5.0)
+                except asyncio.CancelledError:
+                    fork_cancelled.set()
+                    raise
+
+        div_eng = StalledDivergeEngine()
+        div_plane, _ = self._plane(div_eng, token_decoder=lambda ids: "".join(chr(int(t)) for t in ids))
+        self._register_actor(div_plane, "stall-1", base="p<think>\n", gen="plan</think>\n\n", model="m")
+        fork_coro = asyncio.create_task(div_plane.fork({"request_id": "stall-1", "context": {}, "snapshot": {"attempt": 1}}))
+        await asyncio.wait_for(stalled_started.wait(), timeout=1.0)
+        div_plane.append_actor_generated_token_ids("stall-1", [ord(c) for c in '<tool_call>\n<function=edit'])
+        with self.assertRaises(ControlRequestClosedError):
+            await asyncio.wait_for(fork_coro, timeout=0.5)
+        await asyncio.wait_for(fork_cancelled.wait(), timeout=0.5)
+
+        # async_feedback=True returns primary receipt immediately without blocking on slow secondary branches.
+        sec_release = asyncio.Event()
+        sec_started = asyncio.Event()
+
+        class SlowSecondaryEngine(FakeEngine):
+            def __init__(self) -> None:
+                super().__init__()
+                self.capabilities = EngineCapabilities(
+                    prompt=True, token_ids=True, logprobs=True, prefix_cache=True,
+                    cache_read_reporting=True, stop_str_in_output=True,
+                )
+
+            async def stream(self, request: InferenceRequest) -> AsyncIterator[StreamChunk]:
+                self.requests.append(request)
+                if request.extra.get("logprobs"):
+                    from self_speculation.models import TokenLogprob
+                    text = 'read","arguments":{"path":"a.py"}}\n</tool_call>'
+                    tids = tuple(ord(c) for c in text)
+                    a_idx = text.index("a.py")
+                    lps = tuple(
+                        TokenLogprob(
+                            token=f"token_id:{t}",
+                            logprob=-0.05,
+                            top_logprobs={f"token_id:{t}": -0.05, **({f"token_id:{ord('b')}": -0.35} if i == a_idx else {})},
+                        )
+                        for i, t in enumerate(tids)
+                    )
+                    yield StreamChunk(text=text, token_ids=tids, logprobs=lps, finish_reason="stop", usage={"cache_read_tokens": 12})
+                    return
+                sec_started.set()
+                await sec_release.wait()
+                tail = '.py"}}\n</tool_call>'
+                yield StreamChunk(text=tail, token_ids=tuple(ord(c) for c in tail), finish_reason="stop", usage={"cache_read_tokens": 24})
+
+        async_plane, async_fb = self._plane(SlowSecondaryEngine(), token_decoder=lambda ids: "".join(chr(int(t)) for t in ids))
+        self._register_actor(async_plane, "async-sec-1", base="p<think>\n", gen="plan", model="m")
+        receipt_fast = await asyncio.wait_for(
+            async_plane.fork(
+                {"request_id": "async-sec-1", "context": {}, "snapshot": {"attempt": 1}, "options": {"max_calls": 1, "async_feedback": True}},
+                on_tool_call=lambda _c: None,
+            ),
+            timeout=0.5,
+        )
+        self.assertEqual(receipt_fast.request_id, "async-sec-1")
+        await asyncio.wait_for(sec_started.wait(), timeout=0.5)
+        sec_release.set()
+        deadline = asyncio.get_running_loop().time() + 1.0
+        while (not async_fb.submitted or len(async_fb.submitted[-1].drafts) < 2) and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.005)
+        self.assertEqual({d.tool_calls[0].arguments["path"] for d in async_fb.submitted[-1].drafts}, {"a.py", "b.py"})
+
+        # Setting max_secondary_branches=0 disables secondary logprob branches cleanly.
         class _CountingEngine(FakeEngine):
             def __init__(self) -> None:
                 super().__init__()
@@ -955,16 +1026,14 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
 
         conc_eng = _CountingEngine()
         conc_plane, _ = self._plane(conc_eng, token_decoder=lambda _ids: "<think>\n")
+        conc_plane.fork_runner.max_secondary_branches = 0
         self._register_actor(conc_plane, "c3", base="p<think>\n", gen="x", model="m")
-        conc_plane.fork_runner._active_forks = 2
         await conc_plane.fork(
             {"request_id": "c3", "context": {}, "snapshot": {"attempt": 1}, "options": {"max_calls": 1}},
             on_tool_call=lambda _c: None,
         )
         self.assertEqual(len(conc_eng.requests), 1)
         self.assertNotIn("logprobs", conc_eng.requests[0].extra)
-        self.assertEqual(conc_plane.fork_runner._active_forks, 2)
-        conc_plane.fork_runner._active_forks = 0
 
     async def test_fork_async_feedback_submits_first_call_before_trailing_eof_without_duplicate(self) -> None:
         release_tail = asyncio.Event()

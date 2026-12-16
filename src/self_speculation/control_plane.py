@@ -55,17 +55,16 @@ ACTOR_PROMPT_TAIL_TOKENS = 24
 ACTOR_PROMPT_TAIL_CHARS = 192
 CANDIDATE_ID_HASH_LENGTH = 16
 MAX_CACHED_BOUNDARIES = 64
-MAX_CACHED_TOKEN_SEQUENCES = 256
+MAX_CACHED_TOKEN_SEQUENCES = 4096
 MAX_CACHED_TOKEN_TEXTS = 65536
 DEFAULT_MAX_GENERATED_TOKENS = 131072
 MAX_CACHED_ACTOR_PROMPTS = 32
 MAX_INFLIGHT_ACTOR_REQUESTS = MAX_CACHED_ACTOR_PROMPTS * 4
 INCREMENTAL_TOKENIZE_BACKOFF_TOKENS = 32
 INCREMENTAL_TOKENIZE_CHARS_PER_TOKEN_ESTIMATE = 3
-MAX_PREFIX_RING_PER_KEY = 4
+MAX_PREFIX_RING_PER_KEY = MAX_CACHED_ACTOR_PROMPTS
 FORK_BRANCH_TOP_LOGPROBS = 5
 FORK_MAX_SECONDARY_BRANCHES = 2
-DEFAULT_MIN_BRANCH_LOGPROB = -2.302585
 GREEDY_ALT_MAX_LOGPROB = -math.log(2.0)
 NON_ACTIONABLE_BRANCH_MARKERS = ("<|im_end|>", "<|endoftext|>", "<|eot_id|>", "</s>", "</tool_call>", "</function>")
 
@@ -325,6 +324,7 @@ class _ActorCacheEntry:
     stream_ended: bool = False
     prewarm_event: asyncio.Event | None = None
     token_event: asyncio.Event | None = None
+    token_waiters: list[asyncio.Event] = field(default_factory=list)
     rendered_bases: dict[str, tuple[InferenceRequest, Any, str]] = field(default_factory=dict)
 
 
@@ -350,12 +350,10 @@ class SnapshotForkRunner:
     max_cached_bases: int = 256
     prewarm_wait_s: float = 0.0
     max_secondary_branches: int = FORK_MAX_SECONDARY_BRANCHES
-    min_branch_logprob: float | None = DEFAULT_MIN_BRANCH_LOGPROB
     draft_cache: DraftBuildCache | None = None
     _actors: dict[str, _ActorCacheEntry] = field(default_factory=dict, init=False, repr=False)
     _token_seq_cache: dict[str, tuple[int, ...]] = field(default_factory=dict, init=False, repr=False)
     _token_text_cache: dict[int, str] = field(default_factory=dict, init=False, repr=False)
-    _active_forks: int = field(default=0, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.max_draft_tokens <= 0:
@@ -376,6 +374,10 @@ class SnapshotForkRunner:
                 oldest.prewarm_event.set()
             if oldest.token_event is not None:
                 oldest.token_event.set()
+            if oldest.token_waiters:
+                for ev in oldest.token_waiters:
+                    ev.set()
+                oldest.token_waiters.clear()
         return entry
 
     def _wake_prewarm(self, entry: _ActorCacheEntry) -> None:
@@ -388,6 +390,11 @@ class SnapshotForkRunner:
         if entry.token_event is not None:
             entry.token_event.set()
             entry.token_event = None
+        if entry.token_waiters:
+            waiters = list(entry.token_waiters)
+            entry.token_waiters.clear()
+            for ev in waiters:
+                ev.set()
 
     def register_actor_context(
         self, request_id: str, provider_payload: Mapping[str, Any], *, wait_for_prefill: bool = False
@@ -632,8 +639,7 @@ class SnapshotForkRunner:
         if inspect.isawaitable(encoded):
             encoded = await encoded
         result = tuple(int(item) for item in encoded)
-        if len(self._token_seq_cache) < MAX_CACHED_TOKEN_SEQUENCES:
-            self._token_seq_cache[text] = result
+        _lru_put(self._token_seq_cache, text, result, MAX_CACHED_TOKEN_SEQUENCES)
         return result
 
     def _resolve_actor_request(self, request_id: str, payload: Mapping[str, Any], context: Mapping[str, Any]) -> InferenceRequest:
@@ -728,72 +734,7 @@ class SnapshotForkRunner:
         profile_renderer = self.prompt_renderers.get(resolution.profile.prompt_renderer) if resolution is not None else None
         entry = self._actors.get(request_id)
         actor_prompt_ids = entry.prompt_ids if (entry is not None and actor_request.prompt is None) else None
-        effective_branch_limit = max(0, self.max_secondary_branches)
-        if effective_branch_limit > 0:
-            active_now = self._active_forks
-            if active_now >= 2:
-                effective_branch_limit = 0
-            elif active_now == 1:
-                effective_branch_limit = min(effective_branch_limit, 1)
-        self._active_forks += 1
-        try:
-            return await self._run_inner(
-                payload=payload,
-                request_id=request_id,
-                context=context,
-                options=options,
-                fork_started_at=fork_started_at,
-                build_started_at=build_started_at,
-                prefill_wait_ms=prefill_wait_ms,
-                actor_request=actor_request,
-                snapshot=snapshot,
-                probe_attempt=probe_attempt,
-                resolution=resolution,
-                format_name=format_name,
-                forced_prefix=forced_prefix,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                profile_renderer=profile_renderer,
-                entry=entry,
-                actor_prompt_ids=actor_prompt_ids,
-                branch_limit=effective_branch_limit,
-                on_tool_call=on_tool_call,
-                on_tool_call_event=on_tool_call_event,
-                on_first_draft=on_first_draft,
-                on_secondary_draft=on_secondary_draft,
-                on_secondary_task=on_secondary_task,
-            )
-        finally:
-            self._active_forks = max(0, self._active_forks - 1)
-
-    async def _run_inner(
-        self,
-        *,
-        payload: Mapping[str, Any],
-        request_id: str,
-        context: Mapping[str, Any],
-        options: Mapping[str, Any],
-        fork_started_at: float,
-        build_started_at: float,
-        prefill_wait_ms: float,
-        actor_request: InferenceRequest,
-        snapshot: StreamSnapshot,
-        probe_attempt: int,
-        resolution: ProfileResolution | None,
-        format_name: str,
-        forced_prefix: str | None,
-        max_tokens: int,
-        temperature: float,
-        profile_renderer: PromptRenderer | None,
-        entry: _ActorCacheEntry | None,
-        actor_prompt_ids: list[int] | None,
-        branch_limit: int,
-        on_tool_call: Callable[[ToolCall], None] | None,
-        on_tool_call_event: Callable[[ToolCall, str, int], None] | None,
-        on_first_draft: Callable[[DraftRequest], None] | None,
-        on_secondary_draft: Callable[[DraftRequest], None] | None,
-        on_secondary_task: Callable[[asyncio.Task[tuple[DraftRequest, ...]]], None] | None,
-    ) -> DraftRequest:
+        branch_limit = max(0, self.max_secondary_branches)
         if actor_prompt_ids is not None and entry is not None and self.token_decoder is not None:
             if entry.prompt_text is not None:
                 base_prompt = entry.prompt_text
@@ -906,6 +847,9 @@ class SnapshotForkRunner:
         else:
             base_prompt_token_ids = []
 
+        if used_exact_token_ids and entry is not None and entry.stream_ended:
+            raise ControlRequestClosedError(f"self-speculation request {request_id!r} closed")
+
         collect_logprobs = (
             branch_limit > 0
             and used_exact_token_ids
@@ -1017,7 +961,6 @@ class SnapshotForkRunner:
                 _decode_single_sync,
                 limit=branch_limit,
                 close_text=close_text,
-                min_logprob=self.min_branch_logprob,
             )
             if collect_logprobs
             else None
@@ -1026,6 +969,30 @@ class SnapshotForkRunner:
             getattr(self.token_decoder, "__call__", None)
         )
 
+        def _start_abort_watcher(
+            target_task: asyncio.Task[Any], check_abort: Callable[[], Awaitable[str | None]]
+        ) -> asyncio.Task[None] | None:
+            if not used_exact_token_ids or entry is None:
+                return None
+
+            async def _watch() -> None:
+                while not target_task.done():
+                    if await check_abort() is not None:
+                        if not target_task.done():
+                            target_task.cancel()
+                        return
+                    live_entry = self._actors.get(request_id)
+                    if live_entry is None or live_entry.stream_ended:
+                        return
+                    ev = asyncio.Event()
+                    live_entry.token_waiters.append(ev)
+                    try:
+                        await ev.wait()
+                    except asyncio.CancelledError:
+                        return
+
+            return asyncio.create_task(_watch())
+
         async def _run_one_secondary_branch(
             branch_idx: int,
             prefix_toks: list[int],
@@ -1033,7 +1000,10 @@ class SnapshotForkRunner:
             init_close: int,
             init_boundary: int,
         ) -> tuple[tuple[ToolCall, ...], str] | None:
-            if init_boundary >= 0 or self._actors.get(request_id) is None:
+            if init_boundary >= 0:
+                return None
+            init_entry = self._actors.get(request_id)
+            if init_entry is None or init_entry.stream_ended:
                 return None
             try:
                 branch_seed_text = await _decode_ids(prefix_toks)
@@ -1062,28 +1032,50 @@ class SnapshotForkRunner:
                 branch_decoder = self.parser_registry.decoder(decoder_name, initial_text=continuation.decoder_prefix)
                 branch_decoded: list[ToolCall] = list(branch_decoder.feed(StreamChunk(text=branch_seed_text)))
                 b_checked, b_close, b_boundary = init_checked, init_close, init_boundary
+                sec_aborted = False
+
+                async def _secondary_abort() -> str | None:
+                    nonlocal b_checked, b_close, b_boundary, sec_aborted
+                    live_entry = self._actors.get(request_id)
+                    if live_entry is None or live_entry.stream_ended:
+                        sec_aborted = True
+                        return "closed"
+                    if boundary_ids and len(live_entry.generated_ids) > b_checked:
+                        prev_len = b_checked
+                        b_checked = len(live_entry.generated_ids)
+                        b_close, b_boundary = _boundary_status(
+                            live_entry.generated_ids, close_ids, boundary_ids,
+                            close_pos=b_close, start_from=prev_len,
+                        )
+                    if b_boundary >= 0:
+                        sec_aborted = True
+                        return "superseded"
+                    return None
+
                 if not branch_decoded:
                     branch_iter = self.engine.stream(branch_req).__aiter__()
-                    try:
+
+                    async def _consume_branch() -> None:
                         async for bchunk in branch_iter:
-                            live_entry = self._actors.get(request_id)
-                            if live_entry is None:
+                            if await _secondary_abort() is not None:
                                 break
-                            if boundary_ids and len(live_entry.generated_ids) > b_checked:
-                                prev_len = b_checked
-                                b_checked = len(live_entry.generated_ids)
-                                b_close, b_boundary = _boundary_status(
-                                    live_entry.generated_ids, close_ids, boundary_ids,
-                                    close_pos=b_close, start_from=prev_len,
-                                )
-                                if b_boundary >= 0:
-                                    break
                             if b_newly := branch_decoder.feed(bchunk):
                                 branch_decoded.extend(b_newly)
                                 break
-                        if not branch_decoded and b_boundary < 0 and self._actors.get(request_id) is not None:
+                        live_after = self._actors.get(request_id)
+                        if not sec_aborted and not branch_decoded and b_boundary < 0 and live_after is not None and not live_after.stream_ended:
                             branch_decoded.extend(branch_decoder.finish())
+
+                    branch_task = asyncio.create_task(_consume_branch())
+                    sec_watcher = _start_abort_watcher(branch_task, _secondary_abort)
+                    try:
+                        await branch_task
+                    except asyncio.CancelledError:
+                        if not sec_aborted:
+                            raise
                     finally:
+                        if sec_watcher is not None and not sec_watcher.done():
+                            sec_watcher.cancel()
                         bclose = getattr(branch_iter, "aclose", None)
                         if bclose is not None:
                             await bclose()
@@ -1176,7 +1168,41 @@ class SnapshotForkRunner:
             common_chars = min(len(actor_text), len(cmp_fork))
             return cmp_fork[:common_chars] != actor_text[:common_chars]
 
-        try:
+        primary_abort_reason: str | None = None
+
+        async def _primary_abort() -> str | None:
+            nonlocal last_checked_gen_len, actor_close_pos, actor_boundary_pos, primary_abort_reason
+            if not used_exact_token_ids:
+                return None
+            live_entry = self._actors.get(request_id)
+            if live_entry is None or live_entry.stream_ended:
+                primary_abort_reason = "closed"
+                return primary_abort_reason
+            live_gen_ids = live_entry.generated_ids
+            if boundary_ids and len(live_gen_ids) > last_checked_gen_len:
+                prev_len = last_checked_gen_len
+                last_checked_gen_len = len(live_gen_ids)
+                if actor_boundary_pos < 0:
+                    actor_close_pos, actor_boundary_pos = _boundary_status(
+                        live_gen_ids, close_ids, boundary_ids,
+                        close_pos=actor_close_pos, start_from=prev_len,
+                    )
+                if actor_boundary_pos >= 0:
+                    if not track_tc_prefix:
+                        superseded = True
+                    else:
+                        actor_tc_tail = live_gen_ids[actor_boundary_pos + len(boundary_ids) :]
+                        superseded = (
+                            (bool(call_close_ids) and _find_subsequence(actor_tc_tail, call_close_ids) >= 0)
+                            or await _tc_prefix_diverged(actor_tc_tail)
+                        )
+                    if superseded:
+                        primary_abort_reason = "superseded"
+                        return primary_abort_reason
+            return None
+
+        async def _consume_primary() -> None:
+            nonlocal early_draft_emitted, first_chunk_ms, output_chunks, decoded_tokens, trailing_after_call, unmatched_close_tail, stopped_early, stream_finished, cache_read_tokens, reported_prompt_tokens
             async for chunk in iterator:
                 if track_tc_prefix:
                     if chunk.token_ids:
@@ -1219,36 +1245,16 @@ class SnapshotForkRunner:
                             _launch_secondary_branches(certified)
                             if branch_selector.saturated:
                                 break
-                if used_exact_token_ids:
-                    live_entry = self._actors.get(request_id)
-                    if live_entry is None:
-                        if decoded:
-                            stopped_early = True
-                            break
-                        raise ControlRequestClosedError(f"self-speculation request {request_id!r} closed")
-                    live_gen_ids = live_entry.generated_ids
-                    if boundary_ids and len(live_gen_ids) > last_checked_gen_len:
-                        prev_len = last_checked_gen_len
-                        last_checked_gen_len = len(live_gen_ids)
-                        if actor_boundary_pos < 0:
-                            actor_close_pos, actor_boundary_pos = _boundary_status(
-                                live_gen_ids, close_ids, boundary_ids,
-                                close_pos=actor_close_pos, start_from=prev_len,
-                            )
-                        if actor_boundary_pos >= 0:
-                            if not track_tc_prefix:
-                                superseded = True
-                            else:
-                                actor_tc_tail = live_gen_ids[actor_boundary_pos + len(boundary_ids) :]
-                                superseded = (
-                                    (bool(call_close_ids) and _find_subsequence(actor_tc_tail, call_close_ids) >= 0)
-                                    or await _tc_prefix_diverged(actor_tc_tail)
-                                )
-                            if superseded:
-                                if decoded:
-                                    stopped_early = True
-                                    break
-                                raise ControlRequestClosedError("self-speculation fork superseded by actor tool call")
+                if await _primary_abort() is not None:
+                    if decoded:
+                        stopped_early = True
+                        break
+                    msg = (
+                        f"self-speculation request {request_id!r} closed"
+                        if primary_abort_reason == "closed"
+                        else "self-speculation fork superseded by actor tool call"
+                    )
+                    raise ControlRequestClosedError(msg)
                 if first_chunk_ms is None:
                     first_chunk_ms = (time.perf_counter() - fork_built_at) * 1000
                 output_chunks += int(chunk.has_output)
@@ -1328,6 +1334,28 @@ class SnapshotForkRunner:
                     ):
                         stopped_early = True
                         break
+
+        primary_task = asyncio.create_task(_consume_primary()) if (used_exact_token_ids and entry is not None) else None
+        primary_watcher = _start_abort_watcher(primary_task, _primary_abort) if primary_task is not None else None
+        try:
+            if primary_task is not None:
+                try:
+                    await primary_task
+                except asyncio.CancelledError:
+                    if primary_abort_reason is None:
+                        raise
+            else:
+                await _consume_primary()
+            if primary_abort_reason is not None and not stopped_early:
+                if decoded:
+                    stopped_early = True
+                else:
+                    msg = (
+                        f"self-speculation request {request_id!r} closed"
+                        if primary_abort_reason == "closed"
+                        else "self-speculation fork superseded by actor tool call"
+                    )
+                    raise ControlRequestClosedError(msg)
             if not stopped_early:
                 tail_decoded = decoder.finish()
                 if tail_decoded:
@@ -1347,9 +1375,13 @@ class SnapshotForkRunner:
                                 on_tool_call(coerced)
                     _finalize_secondary_branches(coerced_tail)
         except BaseException:
+            if primary_task is not None and not primary_task.done():
+                primary_task.cancel()
             await _cancel_secondary_tasks()
             raise
         finally:
+            if primary_watcher is not None and not primary_watcher.done():
+                primary_watcher.cancel()
             close = getattr(iterator, "aclose", None)
             if close is not None:
                 await close()
@@ -1827,6 +1859,23 @@ class SelfSpeculationControlPlane:
         root = _conversation_root_key(payload)
         return root is not None and root in self._warmed_conversation_roots
 
+    def _kv_share_compatible(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        actor_kw: Mapping[str, Any] | None,
+    ) -> bool:
+        if _is_thinking_disabled(payload):
+            return True
+        if _is_thinking_enabled(payload) or actor_kw is None:
+            return False
+        return not _is_thinking_enabled(
+            {
+                "chat_template_kwargs": actor_kw,
+                **({"reasoning_effort": actor_kw["reasoning_effort"]} if "reasoning_effort" in actor_kw else {}),
+            }
+        )
+
     async def acquire_prefix_prefill(
         self,
         payload: Mapping[str, Any],
@@ -1836,15 +1885,23 @@ class SelfSpeculationControlPlane:
         actor_request_id: str | None = None,
         prefix_key: tuple[str, bytes, bytes] | None = None,
     ) -> Any:
-        """Coalesce concurrent no-thinking drafters onto a single in-flight Actor or leader-Drafter prefill."""
+        """Coalesce concurrent compatible drafters onto a single in-flight Actor or leader-Drafter prefill."""
         noop = lambda _warmed=False: None
-        if timeout_s <= 0 or self.fork_runner is None or payload.get("request_id") or not _is_thinking_disabled(payload):
+        if timeout_s <= 0 or self.fork_runner is None or payload.get("request_id") or _is_thinking_enabled(payload):
             return noop
         sig = prefix_sig if prefix_sig is not None else _chat_prefix_signature(payload)
         if sig is None:
             return noop
         actor_id = str(actor_request_id or "").strip() or None
         resolved_key = prefix_key if prefix_key is not None else self._prefix_cache_key(sig, actor_request_id=actor_id)
+        if not _is_thinking_disabled(payload):
+            actor_kw = (
+                self._actor_req_kwargs.get(actor_id, (None, None))[0]
+                if actor_id
+                else self._actor_thinking_kwargs.get(sig[0])
+            )
+            if not self._kv_share_compatible(payload, actor_kw=actor_kw):
+                return noop
         if resolved_key is not None and resolved_key in self._warmed_prefix_keys:
             return noop
         root = _conversation_root_key(payload)
@@ -2030,10 +2087,10 @@ class SelfSpeculationControlPlane:
         prefix_sig: tuple[str, bytes] | None = None,
         prefix_context: tuple[tuple[str, bytes, bytes], dict[str, Any], bytes] | None = None,
     ) -> dict[str, Any] | None:
-        """Rewrite a no-thinking drafter chat request to share the active Actor's KV prefix cache."""
+        """Rewrite a compatible drafter chat request to share the active Actor's KV prefix cache."""
         if self.fork_runner is None or payload.get("request_id") or not payload.get("stream"):
             return None
-        if not _is_thinking_disabled(payload):
+        if _is_thinking_enabled(payload):
             return None
         model = str(payload.get("model") or "").strip()
         messages = payload.get("messages")
@@ -2061,7 +2118,7 @@ class SelfSpeculationControlPlane:
             chat_template=None,
             default_format=self.fork_runner.default_format,
         )
-        if resolution is None:
+        if resolution is None or not self._kv_share_compatible(payload, actor_kw=actor_kw):
             return None
         force_call = tool_choice == "required"
         cached = self._prefix_id_cache.get(prefix_key) if prefix_key is not None else None
@@ -2073,8 +2130,7 @@ class SelfSpeculationControlPlane:
             hit = token_cache.get(text)
             if hit is None:
                 hit = tuple(int(t) for t in encode_tokens(text))
-                if len(token_cache) < MAX_CACHED_TOKEN_SEQUENCES:
-                    token_cache[text] = hit
+                _lru_put(token_cache, text, hit, MAX_CACHED_TOKEN_SEQUENCES)
             return list(hit)
 
         if cached is None:
@@ -2099,6 +2155,8 @@ class SelfSpeculationControlPlane:
             if not prompt_tail and self.fork_runner.token_decoder is not None:
                 decoded_tail = self.fork_runner.token_decoder(prompt_ids[-ACTOR_PROMPT_TAIL_TOKENS:])
                 prompt_tail = str(decoded_tail or "") if not inspect.isawaitable(decoded_tail) else ""
+                if prompt_tail and prefix_key is not None:
+                    _lru_put(self._prefix_id_cache, prefix_key, (prompt_ids, prompt_tail), MAX_CACHED_ACTOR_PROMPTS)
             cont = self.fork_runner.continuation_planner.plan(
                 prompt_tail, StreamSnapshot(), tool_format=format_name, profile=resolution.profile
             )
@@ -2186,7 +2244,12 @@ class SelfSpeculationControlPlane:
             and state.pending_write is None
             and state.inflight_write is None
         ):
-            return _receipt_with_bundle_observation(state.last_submitted_receipt, combined), None
+            base_rec = (
+                replace(state.last_submitted_receipt, details={**dict(state.last_submitted_receipt.details), "d3_async": True})
+                if not wait
+                else state.last_submitted_receipt
+            )
+            return _receipt_with_bundle_observation(base_rec, combined), None
         async_receipt = (
             _receipt_with_bundle_observation(
                 DraftReceipt(
@@ -2389,8 +2452,8 @@ class SelfSpeculationControlPlane:
             )
         state.latest_fork_attempt = attempt
         options = payload.get("options")
-        defer_secondary = isinstance(options, Mapping) and bool(options.get("continuous", False))
         async_feedback = isinstance(options, Mapping) and bool(options.get("async_feedback", False))
+        defer_secondary = isinstance(options, Mapping) and (bool(options.get("continuous", False)) or async_feedback)
         for previous in tuple(state.active_forks):
             if not previous.done():
                 state.superseded_forks.add(previous)
@@ -3159,7 +3222,6 @@ class StreamingLogprobBranchSelector:
         "_limit",
         "_close_text",
         "_trim_close",
-        "_min_logprob",
         "_cum_lp",
         "_step_texts",
         "_pos_best",
@@ -3170,19 +3232,12 @@ class StreamingLogprobBranchSelector:
     )
 
     def __init__(
-        self,
-        decode_token: Any,
-        *,
-        limit: int,
-        close_text: str = "",
-        trim_close: bool = True,
-        min_logprob: float | None = None,
+        self, decode_token: Any, *, limit: int, close_text: str = "", trim_close: bool = True
     ) -> None:
         self._decode_token = decode_token
         self._limit = max(0, int(limit))
         self._close_text = close_text
         self._trim_close = trim_close
-        self._min_logprob = min_logprob
         self._cum_lp = 0.0
         self._step_texts: list[str] = []
         self._pos_best: dict[int, tuple[float, int, int, str]] = {}
@@ -3210,15 +3265,7 @@ class StreamingLogprobBranchSelector:
 
     @property
     def saturated(self) -> bool:
-        return (
-            self._finished
-            or self._emitted_count >= self._limit
-            or (
-                self._min_logprob is not None
-                and bool(self._step_texts)
-                and (self._cum_lp + GREEDY_ALT_MAX_LOGPROB) < self._min_logprob
-            )
-        )
+        return self._finished or self._emitted_count >= self._limit
 
     def feed(
         self,
@@ -3238,9 +3285,6 @@ class StreamingLogprobBranchSelector:
         for alt_id, alt_lp in top_alts.items():
             if alt_id == chosen_id:
                 continue
-            joint_lp = self._cum_lp + float(alt_lp)
-            if self._min_logprob is not None and joint_lp < self._min_logprob:
-                continue
             alt_text = str(self._decode_token(alt_id) or "")
             if (
                 not alt_text
@@ -3249,7 +3293,7 @@ class StreamingLogprobBranchSelector:
                 or any(marker in alt_text for marker in NON_ACTIONABLE_BRANCH_MARKERS)
             ):
                 continue
-            step_alts.append((joint_lp, pos, alt_id, alt_text))
+            step_alts.append((self._cum_lp + float(alt_lp), pos, alt_id, alt_text))
         if step_alts:
             step_alts.sort(key=lambda item: item[0], reverse=True)
             self._pos_best[pos] = step_alts[0]

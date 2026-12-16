@@ -89,9 +89,9 @@ def _common_prefix_slice(
             while matched < limit and int(sequence[rel + matched]) == candidate[matched]:
                 matched += 1
             return matched
-        win = sequence[rel : rel + limit]
+        win = sequence[rel : rel + limit].tolist()
         for i in range(limit):
-            if int(win[i]) != candidate[i]:
+            if win[i] != candidate[i]:
                 return i
         return limit
     window = _slice_ints(sequence, start, start + limit, offset=offset)

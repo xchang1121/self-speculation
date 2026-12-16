@@ -393,6 +393,21 @@ def create_gateway_app(
 
     actor_template_kwargs: dict[str, dict[str, Any]] = {}
     base_str_len_cache: dict[str, tuple[str, int]] = {}
+    def parse_logprob_id(key: str) -> int | None:
+        if key.startswith("token_id:"):
+            try:
+                return int(key[9:])
+            except ValueError:
+                return None
+        if (cached := logprob_id_cache.get(key)) is not None:
+            return None if cached < 0 else cached
+        parsed = parse_logprob_token_id(key, encode_draft)
+        if len(logprob_id_cache) >= 8192:
+            logprob_id_cache.clear()
+        logprob_id_cache[key] = -1 if parsed is None else int(parsed)
+        return parsed
+
+    logprob_id_cache: dict[str, int] = {}
     drafter_branch_groups: dict[tuple[tuple[str, bytes], str], _DrafterBranchGroup] = {}
 
     def render_prompt_str(req: Any) -> str:
@@ -1121,7 +1136,7 @@ def create_gateway_app(
                                                     for k_str, v_lp in alts_raw.items():
                                                         if (
                                                             v_lp is not None
-                                                            and (aid := parse_logprob_token_id(str(k_str), encode_draft)) is not None
+                                                            and (aid := parse_logprob_id(str(k_str))) is not None
                                                             and aid != tid
                                                         ):
                                                             alt_map[aid] = float(v_lp)
@@ -1280,7 +1295,7 @@ def create_gateway_app(
 
         async def body_stream():
             first_chunk_at: float | None = None
-            chunks, capture_tokens, prefill_signaled, buf = 0, is_streaming_chat and req_id is not None, False, b""
+            chunks, capture_tokens, prefill_signaled, got_prompt_ids, buf = 0, is_streaming_chat and req_id is not None, False, False, b""
             try:
                 if not capture_tokens:
                     async for chunk in upstream_resp.aiter_raw():
@@ -1303,11 +1318,12 @@ def create_gateway_app(
                                     try:
                                         obj = json_loads(payload_bytes)
                                         if isinstance(obj, dict):
-                                            if p_ids := obj.get("prompt_token_ids"):
+                                            if not got_prompt_ids and (p_ids := obj.get("prompt_token_ids")):
                                                 p_text = obj.get("prompt_text")
                                                 control_plane.register_actor_token_ids(
                                                     req_id, p_ids, prompt_text=p_text if isinstance(p_text, str) else None
                                                 )
+                                                got_prompt_ids = True
                                                 prefill_signaled = True
                                                 if injected_return_token_ids:
                                                     obj.pop("prompt_token_ids", None)
