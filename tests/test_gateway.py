@@ -556,6 +556,39 @@ class GatewayTest(unittest.TestCase):
                 await asyncio.wait_for(wait_r, timeout=1.0)
             self.assertTrue(saw_ids_on_wake)
 
+            # _apply_chat_template parses OpenAI stringified tool_call arguments for mapping-only Jinja templates.
+            from self_speculation.gateway import _apply_chat_template
+
+            seen_arg_types: list[type] = []
+
+            class _MappingArgsTokenizer:
+                def apply_chat_template(self, messages, *, tools=None, tokenize=False, add_generation_prompt=True, **_kw):
+                    for msg in messages:
+                        for tc in msg.get("tool_calls") or ():
+                            args = tc["function"]["arguments"]
+                            seen_arg_types.append(type(args))
+                            if not isinstance(args, dict):
+                                raise TypeError("Can only get item pairs from a mapping.")
+                    return "ok"
+
+            rendered = _apply_chat_template(
+                _MappingArgsTokenizer(),
+                [
+                    {"role": "user", "content": "hi"},
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": '{"path":"a.py"}'}}],
+                    },
+                    {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                ],
+                tools,
+                tokenize=False,
+                kwargs={"enable_thinking": True},
+            )
+            self.assertEqual(rendered, "ok")
+            self.assertEqual(seen_arg_types, [dict])
+
         asyncio.run(_run())
 
 

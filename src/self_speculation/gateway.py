@@ -285,6 +285,36 @@ class _GzipRequestDecompressionMiddleware:
         await self.app({**scope, "headers": filtered}, inflated_receive, send)
 
 
+def _normalize_template_messages(messages: Sequence[Any]) -> list[Any]:
+    out: list[Any] | None = None
+    for idx, msg in enumerate(messages):
+        if (
+            isinstance(msg, Mapping)
+            and isinstance(raw_calls := msg.get("tool_calls"), Sequence)
+            and not isinstance(raw_calls, (str, bytes))
+        ):
+            new_calls: list[Any] | None = None
+            for c_idx, tc in enumerate(raw_calls):
+                if (
+                    isinstance(tc, Mapping)
+                    and isinstance(fn := tc.get("function"), Mapping)
+                    and isinstance(raw_args := fn.get("arguments"), str)
+                ):
+                    try:
+                        parsed_args = json_loads(raw_args)
+                    except Exception:
+                        parsed_args = None
+                    if isinstance(parsed_args, Mapping):
+                        if new_calls is None:
+                            new_calls = list(raw_calls)
+                        new_calls[c_idx] = {**tc, "function": {**fn, "arguments": parsed_args}}
+            if new_calls is not None:
+                if out is None:
+                    out = list(messages)
+                out[idx] = {**msg, "tool_calls": new_calls}
+    return out if out is not None else list(messages)
+
+
 def _apply_chat_template(
     tokenizer: Any,
     messages: Sequence[Any],
@@ -293,14 +323,18 @@ def _apply_chat_template(
     tokenize: bool,
     kwargs: Mapping[str, Any],
 ) -> Any:
-    try:
-        return tokenizer.apply_chat_template(
-            list(messages), tools=list(tools) or None, tokenize=tokenize, add_generation_prompt=True, **dict(kwargs)
-        )
-    except TypeError:
-        return tokenizer.apply_chat_template(
-            list(messages), tools=list(tools) or None, tokenize=tokenize, add_generation_prompt=True
-        )
+    norm_messages = _normalize_template_messages(messages)
+    tool_list = list(tools) or None
+    if kwargs:
+        try:
+            return tokenizer.apply_chat_template(
+                norm_messages, tools=tool_list, tokenize=tokenize, add_generation_prompt=True, **dict(kwargs)
+            )
+        except TypeError:
+            pass
+    return tokenizer.apply_chat_template(
+        norm_messages, tools=tool_list, tokenize=tokenize, add_generation_prompt=True
+    )
 
 
 def _sse_frame(chat_id: str, created: int, model_name: str, choices: list[dict[str, Any]], **extra: Any) -> bytes:
