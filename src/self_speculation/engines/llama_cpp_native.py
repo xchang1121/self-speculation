@@ -143,7 +143,7 @@ class LlamaCppPythonEngine:
             )
         self.llama, self.draft_model, self.prompt_renderer = llama, draft_model, prompt_renderer
         self.generation_kwargs = dict(generation_kwargs or {})
-        self.draft_request_predicate = draft_request_predicate or (lambda r: not r.request_id.endswith(":fork"))
+        self.draft_request_predicate = draft_request_predicate or (lambda r: r.parent_request_id is None)
         self.name, self._generation_lock = name, threading.RLock()
         if max_context_tokens is None and callable(n_ctx := getattr(llama, "n_ctx", None)):
             max_context_tokens = int(n_ctx())

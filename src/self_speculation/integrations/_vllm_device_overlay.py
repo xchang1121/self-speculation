@@ -23,9 +23,9 @@ except Exception:  # pragma: no cover - CPU / non-Triton environments
 
 
 MAX_SLOTS = 64
-MAX_CANDS = 32
+MAX_CANDS = 64
 MAX_BOUND_POOL = 256
-MAX_DRAFT_POOL = 4096
+MAX_DRAFT_POOL = 16384
 MAX_K = 32
 SCAN_BLOCK = 64
 MAX_LOG_STEPS = 512

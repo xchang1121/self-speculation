@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import self_speculation
 from self_speculation import (
     StreamChunk,
+    ToolCallDelta,
     default_parser_registry,
     default_profile_registry,
     is_qwen35_family,
@@ -54,6 +55,26 @@ class ParsersAndProfilesTest(unittest.TestCase):
         self.assertIn("<tool_call>", prompt)
         self.assertIn("read", prompt)
         self.assertTrue(hasattr(self_speculation, "__version__"))
+
+    def test_structured_tool_call_deltas_preserve_repeated_tokens(self) -> None:
+        dec = default_parser_registry().decoder("auto")
+        fragments = ['{"code":', ' "1', "1", "1", '", "arr": ', "[", "[", "]", "]", ', "pad": " ', " ", '"}']
+        emitted = []
+        for idx, frag in enumerate(fragments):
+            emitted.extend(
+                dec.feed(
+                    StreamChunk(
+                        tool_call_deltas=(
+                            ToolCallDelta(index=0, call_id="c1" if idx == 0 else None, name="bash", arguments=frag),
+                        ),
+                        finish_reason="tool_calls" if idx == len(fragments) - 1 else None,
+                    )
+                )
+            )
+        emitted.extend(dec.finish())
+        self.assertEqual(len(emitted), 1)
+        self.assertEqual(emitted[0].name, "bash")
+        self.assertEqual(emitted[0].arguments, {"code": "111", "arr": [[]], "pad": "  "})
 
 
 if __name__ == "__main__":

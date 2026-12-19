@@ -2117,7 +2117,7 @@ class SelfSpeculationControlPlane:
             profile="auto",
             model_name=model,
             format_name=None,
-            chat_template=None,
+            chat_template=_chat_template(payload) or self.fork_runner.default_chat_template,
             default_format=self.fork_runner.default_format,
         )
         if resolution is None or not self._kv_share_compatible(payload, actor_kw=actor_kw):
@@ -2516,7 +2516,8 @@ class SelfSpeculationControlPlane:
                 state.latest_secondary_attempt = attempt
             elif deferred_secondary:
                 active_sec = [task for task in state.secondary_tasks if not task.done()]
-                _cancel_tasks(active_sec[: max(0, len(active_sec) - (FORK_MAX_SECONDARY_BRANCHES - 1))])
+                max_secondary = max(1, self.fork_runner.max_secondary_branches)
+                _cancel_tasks(active_sec[: max(0, len(active_sec) - (max_secondary - 1))])
                 for sec_task in deferred_secondary:
                     self._schedule_secondary_drafts(request_id, state, sec_task, attempt, on_secondary_ready)
             state.state_version += 1

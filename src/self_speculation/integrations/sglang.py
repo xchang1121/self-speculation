@@ -85,7 +85,7 @@ def _worker_init(original: Callable[..., Any], worker: Any, *args: Any, **kwargs
     result = original(worker, *args, **kwargs)
     draft_token_num = _positive_int(getattr(worker, "draft_token_num", None), "draft_token_num")
     try:
-        inject_window = int(os.environ.get("SELF_SPECULATION_INJECT_WINDOW", "200"))
+        inject_window = int(os.environ.get("SELF_SPECULATION_INJECT_WINDOW", "512"))
     except ValueError as error:
         raise SGLangIntegrationError("SELF_SPECULATION_INJECT_WINDOW must be an integer") from error
     setattr(worker, _STORE_ATTRIBUTE, BoundaryDraftStore(max_draft_tokens=draft_token_num, inject_window=inject_window))
