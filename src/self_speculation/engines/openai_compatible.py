@@ -54,7 +54,7 @@ def _argument_fragment(value: Any) -> str:
     return value if isinstance(value, str) else json_dumps_bytes(value).decode("utf-8")
 
 
-def _tool_deltas(delta: Mapping[str, Any]) -> tuple[ToolCallDelta, ...]:
+def _tool_deltas(delta: Mapping[str, Any], *, cumulative: bool = False) -> tuple[ToolCallDelta, ...]:
     calls: list[ToolCallDelta] = []
     for item in delta.get("tool_calls") or ():
         if not isinstance(item, Mapping):
@@ -67,6 +67,7 @@ def _tool_deltas(delta: Mapping[str, Any]) -> tuple[ToolCallDelta, ...]:
                 call_id=item.get("id"),
                 name=str(fn.get("name") or item.get("name") or ""),
                 arguments=_argument_fragment(fn.get("arguments", item.get("arguments"))),
+                cumulative=cumulative,
             )
         )
     return tuple(calls)
@@ -236,13 +237,14 @@ class OpenAICompatibleEngine:
         if choice is None:
             return StreamChunk(usage=usage, raw=payload) if usage else None
         raw_delta = choice.get("delta") or choice.get("message")
+        is_snapshot = not choice.get("delta") and bool(choice.get("message"))
         delta = raw_delta if isinstance(raw_delta, Mapping) else {}
         is_chat = bool(delta) or "delta" in choice or "message" in choice
         text = _content_text(delta.get("content") if is_chat else choice.get("text"))
         reasoning = next((r for k in ("reasoning_content", "reasoning", "reasoning_text") if (r := _content_text(delta.get(k)))), "") if is_chat else ""
         token_ids = tuple(int(item) for item in (choice.get("token_ids") or payload.get("token_ids") or ()))
         return StreamChunk(
-            text=text, reasoning=reasoning, tool_call_deltas=_tool_deltas(delta) if is_chat else (),
+            text=text, reasoning=reasoning, tool_call_deltas=_tool_deltas(delta, cumulative=is_snapshot) if is_chat else (),
             token_ids=token_ids,
             logprobs=(_chat_logprobs if is_chat else _completion_logprobs)(choice.get("logprobs")),
             finish_reason=choice.get("finish_reason"), usage=usage, raw=payload,

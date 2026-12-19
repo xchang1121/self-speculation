@@ -76,6 +76,44 @@ class ParsersAndProfilesTest(unittest.TestCase):
         self.assertEqual(emitted[0].name, "bash")
         self.assertEqual(emitted[0].arguments, {"code": "111", "arr": [[]], "pad": "  "})
 
+    def test_structured_tool_call_nested_prefix_delta_vs_cumulative(self) -> None:
+        dec = default_parser_registry().decoder("auto")
+        emitted = []
+        for idx, frag in enumerate(('{"x":', '{"x":1}', "}")):
+            emitted.extend(
+                dec.feed(
+                    StreamChunk(
+                        tool_call_deltas=(
+                            ToolCallDelta(index=0, call_id="c2" if idx == 0 else None, name="fn", arguments=frag),
+                        ),
+                        finish_reason="tool_calls" if idx == 2 else None,
+                    )
+                )
+            )
+        emitted.extend(dec.finish())
+        self.assertEqual(len(emitted), 1)
+        self.assertEqual(emitted[0].arguments, {"x": {"x": 1}})
+
+        snap_dec = default_parser_registry().decoder("auto")
+        snap_out = list(
+            snap_dec.feed(
+                StreamChunk(
+                    tool_call_deltas=(ToolCallDelta(index=0, call_id="c3", name="fn", arguments='{"a":', cumulative=True),),
+                )
+            )
+        )
+        snap_out.extend(
+            snap_dec.feed(
+                StreamChunk(
+                    tool_call_deltas=(ToolCallDelta(index=0, name="fn", arguments='{"a":1}', cumulative=True),),
+                    finish_reason="tool_calls",
+                )
+            )
+        )
+        snap_out.extend(snap_dec.finish())
+        self.assertEqual(len(snap_out), 1)
+        self.assertEqual(snap_out[0].arguments, {"a": 1})
+
 
 if __name__ == "__main__":
     unittest.main()

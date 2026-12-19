@@ -102,20 +102,18 @@ class _StructuredState:
     arguments: str = ""
 
 
-def _merge_name(current: str, fragment: str) -> str:
+def _merge_name(current: str, fragment: str, *, cumulative: bool) -> str:
     if not fragment:
         return current
-    if not current or fragment == current or fragment.startswith(current):
+    if cumulative or not current or fragment == current:
         return fragment
     return current + fragment
 
 
-def _merge_arguments(current: str, fragment: str) -> str:
+def _merge_arguments(current: str, fragment: str, *, cumulative: bool) -> str:
     if not fragment:
         return current
-    if not current:
-        return fragment
-    if len(fragment) > len(current) and fragment.startswith(current):
+    if cumulative or not current:
         return fragment
     return current + fragment
 
@@ -162,8 +160,8 @@ class StreamingToolCallDecoder:
         state = self._structured.setdefault(delta.index, _StructuredState())
         if delta.call_id:
             state.call_id = delta.call_id
-        state.name = _merge_name(state.name, delta.name)
-        state.arguments = _merge_arguments(state.arguments, delta.arguments)
+        state.name = _merge_name(state.name, delta.name, cumulative=delta.cumulative)
+        state.arguments = _merge_arguments(state.arguments, delta.arguments, cumulative=delta.cumulative)
 
     def _structured_calls(self, *, final: bool) -> tuple[ToolCall, ...]:
         calls: list[ToolCall] = []

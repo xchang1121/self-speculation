@@ -41,6 +41,7 @@ def _tool_delta(value: Any) -> ToolCallDelta:
         call_id=value.get("call_id") or value.get("id"),
         name=str(value.get("name", "")),
         arguments=str(value.get("arguments", "")),
+        cumulative=bool(value.get("cumulative", False)),
     )
 
 

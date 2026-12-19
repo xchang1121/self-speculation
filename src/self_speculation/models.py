@@ -98,6 +98,7 @@ class ToolCallDelta:
     call_id: str | None = None
     name: str = ""
     arguments: str = ""
+    cumulative: bool = False
 
     def __post_init__(self) -> None:
         if self.index < 0:
