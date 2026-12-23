@@ -650,6 +650,20 @@ class SelfSpeculationControlPlaneTest(unittest.IsolatedAsyncioTestCase):
             prompt_str = "".join(chr(t) for t in engine.requests[0].extra["prompt_token_ids"])
             self.assertTrue(prompt_str.endswith(expected_tail), (req_id, prompt_str))
 
+    async def test_registered_stream_survives_prefill_and_observer_cancellation(self) -> None:
+        runner = SnapshotForkRunner(engine=FakeEngine(), tokenizer=tokenize)
+        self.assertIsNone(await runner.wait_for_actor_tokens("r", 0, 0))
+        runner.register_actor_context("r", {"model": "m", "messages": [{"role": "user", "content": "hi"}]}, wait_for_prefill=True)
+        first, second = (asyncio.create_task(runner.wait_for_actor_tokens("r", 0, 0)) for _ in range(2))
+        await asyncio.sleep(0)
+        self.assertFalse(first.done())
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        runner.append_actor_generated_token_ids("r", [1])
+        self.assertEqual(await asyncio.wait_for(second, timeout=1), 1)
+        runner.mark_actor_stream_ended("r")
+        self.assertIsNone(await runner.wait_for_actor_tokens("r", 1))
+
     async def test_continuous_fork_advances_past_actor_progress_and_wakes_on_close(self) -> None:
         import json
         from httpx import ASGITransport, AsyncClient

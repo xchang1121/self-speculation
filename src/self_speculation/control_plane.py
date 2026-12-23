@@ -323,10 +323,28 @@ class _ActorCacheEntry:
     generated_ids: list[int] = field(default_factory=list)
     prefill_ready: bool = False
     stream_ended: bool = False
-    prewarm_event: asyncio.Event | None = None
-    token_event: asyncio.Event | None = None
-    token_waiters: list[asyncio.Event] = field(default_factory=list)
+    _changed: asyncio.Event | None = None
     rendered_bases: dict[str, tuple[InferenceRequest, Any, str]] = field(default_factory=dict)
+
+    @property
+    def changed(self) -> asyncio.Event:
+        """All observers of this state wait for the same transition."""
+        if self._changed is None:
+            self._changed = asyncio.Event()
+        return self._changed
+
+    def notify(self) -> None:
+        if self._changed is not None:
+            self._changed.set()
+            self._changed = None
+
+    def prefilled(self) -> None:
+        self.prefill_ready = True
+        self.notify()
+
+    def close(self) -> None:
+        self.stream_ended = True
+        self.notify()
 
 
 @dataclass(slots=True)
@@ -370,33 +388,8 @@ class SnapshotForkRunner:
         entry = self._actors.pop(request_id, None) or _ActorCacheEntry()
         self._actors[request_id] = entry
         while len(self._actors) > self.max_cached_bases:
-            oldest = self._actors.pop(next(iter(self._actors)))
-            oldest.stream_ended = True
-            if oldest.prewarm_event is not None:
-                oldest.prewarm_event.set()
-            if oldest.token_event is not None:
-                oldest.token_event.set()
-            if oldest.token_waiters:
-                for ev in oldest.token_waiters:
-                    ev.set()
-                oldest.token_waiters.clear()
+            self.evict_cached_base(next(iter(self._actors)))
         return entry
-
-    def _wake_prewarm(self, entry: _ActorCacheEntry) -> None:
-        entry.prefill_ready = True
-        if entry.prewarm_event is not None:
-            entry.prewarm_event.set()
-            entry.prewarm_event = None
-
-    def _wake_tokens(self, entry: _ActorCacheEntry) -> None:
-        if entry.token_event is not None:
-            entry.token_event.set()
-            entry.token_event = None
-        if entry.token_waiters:
-            waiters = list(entry.token_waiters)
-            entry.token_waiters.clear()
-            for ev in waiters:
-                ev.set()
 
     def register_actor_context(
         self, request_id: str, provider_payload: Mapping[str, Any], *, wait_for_prefill: bool = False
@@ -407,7 +400,8 @@ class SnapshotForkRunner:
         entry = self._touch_actor(normalized)
         entry.request = _actor_request(normalized, {}, {"provider_payload": provider_payload})
         if not wait_for_prefill or entry.prompt_ids is not None:
-            self._wake_prewarm(entry)
+            entry.prefill_ready = True
+        entry.notify()
         return True
 
     def register_actor_token_ids(
@@ -420,7 +414,7 @@ class SnapshotForkRunner:
         entry.prompt_ids = [int(token) for token in prompt_token_ids]
         if prompt_text is not None:
             entry.prompt_text = str(prompt_text)
-        self._wake_prewarm(entry)
+        entry.prefilled()
         return True
 
     def append_actor_generated_token_ids(self, request_id: str, token_ids: Sequence[int]) -> bool:
@@ -433,30 +427,23 @@ class SnapshotForkRunner:
         cap = self.engine.capabilities.max_context_tokens or DEFAULT_MAX_GENERATED_TOKENS
         if len(entry.generated_ids) < cap:
             entry.generated_ids.extend(int(t) for t in token_ids[: cap - len(entry.generated_ids)])
-        self._wake_prewarm(entry)
-        self._wake_tokens(entry)
+        entry.prefilled()
         return True
 
     def mark_actor_prefill_ready(self, request_id: str) -> None:
         if self.max_cached_bases > 0 and (normalized := str(request_id or "").strip()):
             if (entry := self._actors.get(normalized)) is not None:
-                self._wake_prewarm(entry)
+                entry.prefilled()
 
     def mark_actor_stream_ended(self, request_id: str) -> None:
         if self.max_cached_bases > 0 and (normalized := str(request_id or "").strip()):
             if (entry := self._actors.get(normalized)) is not None:
-                entry.stream_ended = True
-                self._wake_prewarm(entry)
-                self._wake_tokens(entry)
+                entry.close()
 
     def evict_cached_base(self, request_id: str) -> None:
         entry = self._actors.pop(request_id, None)
         if entry is not None:
-            entry.stream_ended = True
-            if entry.prewarm_event is not None:
-                entry.prewarm_event.set()
-                entry.prewarm_event = None
-            self._wake_tokens(entry)
+            entry.close()
 
     def actor_token_count(self, request_id: str) -> int:
         entry = self._actors.get(request_id)
@@ -578,7 +565,7 @@ class SnapshotForkRunner:
         wake_on_sequences: Sequence[Sequence[int]] = (),
         wake_from: int = 0,
     ) -> int | None:
-        """Wait until the Actor has prefill_ready and either > min_len tokens or a wake sequence, or ends."""
+        """Bound registration only. A registered stream owns its prefill and token lifetime."""
         if self.max_cached_bases <= 0:
             return None
         deadline = None if timeout_s is None else (time.perf_counter() + max(0.0, timeout_s))
@@ -598,39 +585,28 @@ class SnapshotForkRunner:
                     ):
                         return cur_len
                     scan_from = cur_len
-            # prewarm_wait_s bounds waiting for Actor prefill registration; once streaming, wait for tokens/sequences or stream end.
-            remaining = None if (deadline is None or (entry.request is not None and entry.prefill_ready)) else (deadline - time.perf_counter())
-            if remaining is not None and remaining <= 0:
+            if entry.request is not None or deadline is None:
+                await entry.changed.wait()
+                continue
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
                 return None
-            event = entry.token_event or asyncio.Event()
-            entry.token_event = event
             try:
-                if remaining is None:
-                    await event.wait()
-                else:
-                    await asyncio.wait_for(event.wait(), timeout=remaining)
+                await asyncio.wait_for(entry.changed.wait(), timeout=remaining)
             except asyncio.TimeoutError:
-                return None
-            finally:
-                if entry.token_event is event and not event.is_set():
-                    entry.token_event = None
+                if entry.request is None:
+                    return None
 
     async def _wait_for_prewarmed_context(self, request_id: str, timeout_s: float) -> None:
         if timeout_s <= 0 or self.max_cached_bases <= 0:
             return
-        entry = self._actors.get(request_id)
-        if entry is not None and entry.request is not None and entry.prefill_ready:
-            return
-        entry = entry or self._touch_actor(request_id)
-        event = entry.prewarm_event or asyncio.Event()
-        entry.prewarm_event = event
-        try:
-            await asyncio.wait_for(event.wait(), timeout=timeout_s)
-        except asyncio.TimeoutError:
-            pass
-        finally:
-            if entry.prewarm_event is event and not event.is_set():
-                entry.prewarm_event = None
+        entry = self._actors.get(request_id) or self._touch_actor(request_id)
+        deadline = time.perf_counter() + timeout_s
+        while not entry.stream_ended and (entry.request is None or not entry.prefill_ready):
+            try:
+                await asyncio.wait_for(entry.changed.wait(), timeout=deadline - time.perf_counter())
+            except asyncio.TimeoutError:
+                return
 
     async def _cached_tokenize(self, text: str) -> tuple[int, ...]:
         if not text:
@@ -652,7 +628,7 @@ class SnapshotForkRunner:
         if self.max_cached_bases > 0:
             entry = self._touch_actor(request_id)
             entry.request = actor_request
-            entry.prefill_ready = True
+            entry.prefilled()
         return actor_request
 
     async def _render_base_cached(
@@ -986,12 +962,7 @@ class SnapshotForkRunner:
                     live_entry = self._actors.get(request_id)
                     if live_entry is None or live_entry.stream_ended:
                         return
-                    ev = asyncio.Event()
-                    live_entry.token_waiters.append(ev)
-                    try:
-                        await ev.wait()
-                    except asyncio.CancelledError:
-                        return
+                    await live_entry.changed.wait()
 
             return asyncio.create_task(_watch())
 
